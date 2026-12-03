@@ -1,0 +1,1144 @@
+/**
+ * Pi lifecycle hooks and orchestration state-machine wiring (WP-08b).
+ *
+ * This module is deliberately decoupled from `virtual-model.ts`, `registry.ts`
+ * and `dock.ts`: everything those work packages own is injected through
+ * `OrchestratorHookCallbacks`. No module-level mutable state exists — all
+ * per-session flags live on `SessionRuntime`, and the two small de-dup indexes
+ * below live in this function's closure (the Pi host re-runs the extension
+ * factory on `/new`, `/resume` and `/fork` while jiti may reuse module cache).
+ *
+ * `entry_appended` is NOT a public `ExtensionEvent` (P0-2): committed entries
+ * are synced through `SessionRuntime.applyCommittedEntry` and boundary drafts
+ * through `stageBoundaryTransition` + `reconcilePendingBoundary`.
+ *
+ * Every event field used below was verified against
+ * `@earendil-works/pi-coding-agent@1.5.2` `dist/core/extensions/types.d.ts`:
+ *   session_start   { reason }
+ *   session_tree    { newLeafId, oldLeafId, summaryEntry?, fromExtension? }
+ *   session_compact { compactionEntry, fromExtension, reason, willRetry }
+ *   session_shutdown{ reason, targetSessionFile? }
+ *   model_select    { model, previousModel, source: "set"|"cycle"|"restore" }
+ *   before_agent_start { messageType: "user"|"custom", prompt?/message?, ... }
+ *                      -> { message?, systemPrompt? }  (we return neither)
+ *   context_with_system { messages } -> { messages? }
+ *   turn_start      { turnIndex, timestamp }
+ *   message_update  { message, assistantMessageEvent }
+ *   message_end     { message } -> { message? }
+ *   tool_call       { toolCallId, parentToolCallId?, toolName, input }
+ *                   -> { block?, reason?, terminate? }
+ *   tool_execution_start { toolCallId, toolName, args, parentToolCallId? }
+ *   tool_execution_end   { toolCallId, toolName, result, isError, durationMs?, parentToolCallId? }
+ *   turn_end        extends BoundaryState { outcome, entries, continue, ... }
+ *                   -> { entries?, continue? }
+ *   agent_before_settle extends BoundaryState { outcome, ... } -> { entries?, continue? }
+ *   agent_settled   { aborted }
+ */
+
+import type {
+  AgentBeforeSettleEventResult,
+  ContextEventResult,
+  ExtensionAPI,
+  ExtensionContext,
+  MessageEndEventResult,
+  ToolCallEventResult,
+  TurnEndEventResult,
+} from "@earendil-works/pi-coding-agent";
+import { buildClosedCardSnapshot, isExecutorFailure } from "../core/fold.ts";
+import type { MutableOrchestratorState, ToolResultLike } from "../core/fold.ts";
+import { plannerDenialReason } from "../core/policy.ts";
+import { NOTICES, renderRoleSystemSection } from "../core/prompts.ts";
+import type { RolePromptLimits } from "../core/prompts.ts";
+import { ENTRY_PHASE_SEAL, ENTRY_ROLE, MSG_NOTICE, SUMMARY_MAX_CHARS } from "../core/types.ts";
+import type {
+  OrchestratorNoticeDetails,
+  OrchestratorReason,
+  OrchestratorRole,
+  PhaseAskBatch,
+  PhaseAskItem,
+  PhaseCardSnapshot,
+  PhaseSealEntryData,
+  RoleActivity,
+  RoleEntryData,
+  RoleSelection,
+} from "../core/types.ts";
+import type { RouteConfig } from "../core/types.ts";
+import {
+  computeHiddenToolNames,
+  isStillOwnedTool,
+  projectContextWithSystem,
+} from "./tool-visibility.ts";
+import type { ToolInfoLike } from "./tool-visibility.ts";
+import type { SessionRuntime } from "./session-runtime.ts";
+
+// ---------------------------------------------------------------------------
+// Callback contracts (injected by the composition root / WP-08a / WP-10 / WP-11b)
+// ---------------------------------------------------------------------------
+
+/** Minimal structural view of a Pi `Model<any>` used by `isVirtualModel`. */
+export interface VirtualModelLike {
+  readonly provider: string;
+  readonly id: string;
+}
+
+/**
+ * Flexible result of the activation precheck. `null` / `true` mean "valid",
+ * `false` means "invalid (no reason supplied)", a string is the reason to
+ * notify, and the object form is the canonical explicit result.
+ */
+export type ActivationPreconditionResult =
+  | boolean
+  | string
+  | null
+  | { readonly valid: boolean; readonly reason?: string };
+
+/** Everything hooks need from sibling modules, without importing them. */
+export interface OrchestratorHookCallbacks {
+  /** One-shot conflict probe / optional tool registration (WP-10 registry). */
+  probeOptionalTools(ctx: ExtensionContext): void | Promise<void>;
+  /** Re-register the virtual model only when `{contextWindow, maxTokens}` changed (WP-08a). */
+  syncVirtualModelCapacity(ctx: ExtensionContext): void | Promise<void>;
+  /** Idempotent `aboveEditor` Dock mount and `tui` Proxy capture (WP-11b). */
+  ensureDockMounted(ctx: ExtensionContext): void | Promise<void>;
+  /** Config / credentials / `orchestrator_handoff` preflight before activation. */
+  validateActivationPreconditions(
+    ctx: ExtensionContext,
+  ): ActivationPreconditionResult | Promise<ActivationPreconditionResult>;
+  /** Restore a physical model when leaving the virtual one; returns success. */
+  switchToPhysicalFallback(ctx: ExtensionContext): boolean | Promise<boolean>;
+  /** P1-1: switch into the virtual model before writing an `activate` entry. */
+  switchToVirtualModel?(ctx: ExtensionContext): Promise<boolean>;
+  /** True only for this extension's `orchestrator/orchestrator` virtual model. */
+  isVirtualModel(model: VirtualModelLike | undefined): boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Pure low-level readers (hostile / partial event payloads never throw)
+// ---------------------------------------------------------------------------
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function read(record: Record<string, unknown>, key: string): unknown {
+  try {
+    return record[key];
+  } catch {
+    return undefined;
+  }
+}
+
+interface LiveToolCall {
+  readonly id: string;
+  readonly name: string;
+}
+
+/** Every `type === "toolCall"` block of an assistant message. */
+function liveToolCalls(message: unknown): LiveToolCall[] {
+  const record = asRecord(message);
+  if (record === null) return [];
+  const content = read(record, "content");
+  if (!Array.isArray(content)) return [];
+  const calls: LiveToolCall[] = [];
+  for (const block of content) {
+    const item = asRecord(block);
+    if (item === null || read(item, "type") !== "toolCall") continue;
+    const rawId = read(item, "id") ?? read(item, "callId");
+    const name = read(item, "name");
+    if (typeof rawId === "string" && rawId !== "" && typeof name === "string" && name !== "") {
+      calls.push({ id: rawId, name });
+    }
+  }
+  return calls;
+}
+
+/**
+ * Stable identity of one assistant message between the live `message_end`
+ * event and its later persisted branch entry. Used only to keep the real-time
+ * projection from being folded twice by `reconcilePendingBoundary`.
+ */
+function assistantSignature(message: unknown): string {
+  const record = asRecord(message);
+  if (record === null) return "empty";
+  const content = read(record, "content");
+  let text = "";
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      const item = asRecord(block);
+      if (item === null || read(item, "type") !== "text") continue;
+      const value = read(item, "text");
+      if (typeof value === "string") text += value;
+    }
+  }
+  const timestamp = read(record, "timestamp");
+  const parsedTime =
+    typeof timestamp === "number"
+      ? timestamp
+      : typeof timestamp === "string"
+        ? Date.parse(timestamp)
+        : Number.NaN;
+  const stopReason = read(record, "stopReason");
+  return [
+    Number.isFinite(parsedTime) ? parsedTime : 0,
+    typeof stopReason === "string" ? stopReason : "",
+    text.length,
+    text.slice(0, 120),
+    // P2-7: same-millisecond empty-text tool-call messages must not collide.
+    liveToolCalls(message).map((call) => call.id).join(","),
+  ].join("|");
+}
+
+/** P2-7: keep the live projection de-dup indexes bounded in long sessions. */
+const PROJECTION_CAP = 2000;
+
+function capProjection(index: Set<string>): void {
+  if (index.size <= PROJECTION_CAP) return;
+  let excess = index.size - PROJECTION_CAP;
+  for (const value of index) {
+    if (excess <= 0) break;
+    index.delete(value);
+    excess -= 1;
+  }
+}
+
+function contentText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  let text = "";
+  for (const block of value) {
+    const item = asRecord(block);
+    if (item === null || read(item, "type") !== "text") continue;
+    const part = read(item, "text");
+    if (typeof part === "string") text += part;
+  }
+  return text;
+}
+
+function parseJsonRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "string") return asRecord(value);
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return asRecord(parsed);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * P0-5: backfill an externally-supplied `ask_user_question` result into the
+ * active phase card. A same-`callId` batch is replaced in place by the runtime.
+ */
+function askBatchFromResult(
+  callId: string,
+  result: Record<string, unknown> | null,
+): PhaseAskBatch | null {
+  if (result === null) return null;
+  const details = asRecord(read(result, "details"));
+  const fromContent = parseJsonRecord(contentText(read(result, "content")));
+  const payload = details ?? fromContent;
+  if (payload === null) return null;
+  const answersRaw = read(payload, "answers");
+  const questionsRaw = read(payload, "questions");
+  if (!Array.isArray(answersRaw) && !Array.isArray(questionsRaw)) return null;
+  const cancelled =
+    read(payload, "cancelled") === true ||
+    read(payload, "reason") === "user-cancelled" ||
+    read(payload, "reason") === "non-interactive";
+
+  const answerById = new Map<string, { readonly question: string; readonly answer: string }>();
+  if (Array.isArray(answersRaw)) {
+    for (const [index, raw] of answersRaw.entries()) {
+      const item = asRecord(raw);
+      if (item === null) continue;
+      const rawId = read(item, "id");
+      const id =
+        typeof rawId === "string" && rawId !== "" ? rawId : String(index + 1);
+      const custom = read(item, "custom");
+      const selected = read(item, "selected");
+      const selectedText = Array.isArray(selected)
+        ? selected.filter((value): value is string => typeof value === "string" && value.trim() !== "").join(", ")
+        : "";
+      const customText = typeof custom === "string" ? custom.trim() : "";
+      const answer = customText !== "" ? customText : selectedText;
+      const question = read(item, "question");
+      answerById.set(id, {
+        question: typeof question === "string" ? question : "",
+        answer,
+      });
+    }
+  }
+
+  const source: readonly unknown[] =
+    Array.isArray(questionsRaw) && questionsRaw.length > 0
+      ? questionsRaw
+      : Array.isArray(answersRaw)
+        ? answersRaw
+        : [];
+  const items: PhaseAskItem[] = [];
+  for (const [index, raw] of source.entries()) {
+    const item = asRecord(raw);
+    if (item === null) continue;
+    const rawId = read(item, "id");
+    const id = typeof rawId === "string" && rawId !== "" ? rawId : String(index + 1);
+    const rawQuestion = read(item, "question");
+    const found = answerById.get(id);
+    const question =
+      (typeof rawQuestion === "string" && rawQuestion !== ""
+        ? rawQuestion
+        : found?.question) ?? "";
+    const answer = found?.answer ?? "";
+    items.push({
+      id,
+      question,
+      answer: answer === "" ? null : answer,
+      status: cancelled || answer === "" ? "cancelled" : "answered",
+    });
+  }
+  return items.length > 0 ? { callId, items } : null;
+}
+
+function bumpActivity(
+  activity: RoleActivity,
+  failures: number,
+  reasoning: number,
+): RoleActivity {
+  if (failures === 0 && reasoning === 0) return activity;
+  return {
+    toolCalls: activity.toolCalls,
+    toolFailures: activity.toolFailures + failures,
+    reasoningBlocks: activity.reasoningBlocks + reasoning,
+    byTool: activity.byTool,
+  };
+}
+
+function precheckFailure(result: ActivationPreconditionResult): string | null {
+  if (result === true || result === null) return null;
+  if (result === false) return "Orchestrator is not configured. Run /orchestrator config.";
+  if (typeof result === "string") {
+    return result === "" ? "Orchestrator is not configured. Run /orchestrator config." : result;
+  }
+  if (result.valid) return null;
+  return result.reason ?? "Orchestrator is not configured. Run /orchestrator config.";
+}
+
+function selectRoute(route: RouteConfig): RoleSelection {
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...(route.effort !== "" ? { effort: route.effort } : {}),
+  };
+}
+
+function capText(text: string, limit: number): string {
+  return text.length > limit ? text.slice(0, limit) : text;
+}
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+
+export function registerOrchestratorHooks(
+  pi: ExtensionAPI,
+  runtime: SessionRuntime,
+  callbacks: OrchestratorHookCallbacks,
+): void {
+  // Closure-local de-dup indexes: a live assistant/toolResult message is
+  // projected once here, then hidden from the branch tail handed to the
+  // boundary reconciler so counters are never double-applied.
+  const projectedAssistant = new Set<string>();
+  const projectedToolResults = new Set<string>();
+  /** P2-4: ≤80ms throttle for live stream previews (coalesces text deltas). */
+  const STREAM_PREVIEW_INTERVAL_MS = 80;
+  let lastStreamPreviewAt = 0;
+  let pendingStreamDelta = "";
+
+  function resetProjection(): void {
+    projectedAssistant.clear();
+    projectedToolResults.clear();
+    pendingStreamDelta = "";
+    lastStreamPreviewAt = 0;
+  }
+
+  function isProjectedAssistant(entry: unknown): boolean {
+    const record = asRecord(entry);
+    if (record === null || read(record, "type") !== "message") return false;
+    const message = asRecord(read(record, "message"));
+    if (message === null || read(message, "role") !== "assistant") return false;
+    return projectedAssistant.has(assistantSignature(message));
+  }
+
+  function isProjectedToolResult(entry: unknown): boolean {
+    const record = asRecord(entry);
+    if (record === null || read(record, "type") !== "message") return false;
+    const message = asRecord(read(record, "message"));
+    if (message === null || read(message, "role") !== "toolResult") return false;
+    const id = read(message, "toolCallId");
+    return typeof id === "string" && projectedToolResults.has(id);
+  }
+
+  function reconcile(ctx: ExtensionContext): void {
+    // P1-3: pass the FULL branch so a rejected boundary draft can be refolded
+    // from complete truth; only the incremental tail scan skips live projections.
+    const refolded = runtime.reconcilePendingBoundary(
+      ctx.sessionManager.getBranch(),
+      (entry) => isProjectedAssistant(entry) || isProjectedToolResult(entry),
+    );
+    if (refolded) resetProjection();
+  }
+
+  function limits(ctx: ExtensionContext): RolePromptLimits {
+    const config = runtime.getEffectiveConfig(ctx.cwd);
+    return {
+      executorStepCap: config.executorStepCap,
+      toolFailThreshold: config.toolFailThreshold,
+      maxReviewRounds: config.maxReviewRounds,
+    };
+  }
+
+  function syncHiddenThinking(ctx: ExtensionContext): void {
+    runtime.setHiddenThinkingActive(ctx.ui, runtime.getState().role !== null);
+  }
+
+  function closedCard(): PhaseCardSnapshot | undefined {
+    const active = runtime.getState().activeCard;
+    return active !== null && active.kind === "phase"
+      ? buildClosedCardSnapshot(active.card)
+      : undefined;
+  }
+
+  /** Build a whole-value role entry, freezing the open card unless told not to. */
+  function roleData(
+    role: OrchestratorRole | null,
+    reason: OrchestratorReason,
+    overrides: Partial<Omit<RoleEntryData, "v" | "role" | "reason">> = {},
+  ): RoleEntryData {
+    const frozen = closedCard();
+    return {
+      v: 1,
+      role,
+      reason,
+      plan: null,
+      notes: null,
+      reviewRound: 0,
+      prev: runtime.getState().role,
+      selection: null,
+      ...(frozen !== undefined && overrides.closedCard === undefined ? { closedCard: frozen } : {}),
+      ...overrides,
+    };
+  }
+
+  function appendRole(ctx: ExtensionContext, data: RoleEntryData): void {
+    pi.appendEntry(ENTRY_ROLE, data);
+    runtime.applyCommittedEntry(ctx.sessionManager.getBranch().at(-1));
+  }
+
+  function appendSeal(ctx: ExtensionContext, data: PhaseSealEntryData): void {
+    pi.appendEntry(ENTRY_PHASE_SEAL, data);
+    runtime.applyCommittedEntry(ctx.sessionManager.getBranch().at(-1));
+  }
+
+  function hiddenNotice(
+    content: string,
+    details: OrchestratorNoticeDetails,
+  ): {
+    readonly type: "custom_message";
+    readonly customType: typeof MSG_NOTICE;
+    readonly content: string;
+    readonly display: false;
+    readonly details: OrchestratorNoticeDetails;
+  } {
+    return { type: "custom_message", customType: MSG_NOTICE, content, display: false, details };
+  }
+
+  // -- session lifecycle ----------------------------------------------------
+
+  pi.on("session_start", async (_event, ctx) => {
+    runtime.cleanupTimers();
+    runtime.stepRole = null;
+    runtime.pendingActivate = false;
+    runtime.pendingOff = false;
+    runtime.pendingBoundarySync = false;
+    runtime.internalModelSwitch = false;
+    runtime.previousModel = null;
+    runtime.isRunning = false;
+    resetProjection();
+
+    await callbacks.probeOptionalTools(ctx);
+    // Full O(N) deterministic rebuild; rehydrateFromBranch sets hydrated=true.
+    runtime.rehydrateFromBranch(ctx.sessionManager.getBranch());
+    // P1-10: never mount a terminal widget in rpc / print / json modes.
+    if (ctx.mode === "tui") await callbacks.ensureDockMounted(ctx);
+    await callbacks.syncVirtualModelCapacity(ctx);
+    syncHiddenThinking(ctx);
+    const warning = runtime.consumeConfigWarning();
+    if (warning !== null) ctx.ui.notify(warning, "warning");
+    runtime.requestRender();
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    // P2-7: control flags from the old branch must not leak into the new tree.
+    runtime.stepRole = null;
+    runtime.pendingOff = false;
+    runtime.pendingActivate = false;
+    resetProjection();
+    runtime.rehydrateFromBranch(ctx.sessionManager.getBranch());
+    syncHiddenThinking(ctx);
+    runtime.requestRender();
+  });
+
+  pi.on("session_compact", (_event, ctx) => {
+    resetProjection();
+    runtime.rehydrateFromBranch(ctx.sessionManager.getBranch());
+    syncHiddenThinking(ctx);
+    runtime.requestRender();
+  });
+
+  pi.on("session_shutdown", (_event, ctx) => {
+    runtime.cleanupTimers();
+    runtime.isRunning = false;
+    runtime.stepRole = null;
+    // P1-10: remove the terminal widget so a reload does not stack dock lines.
+    if (ctx.mode === "tui") ctx.ui.setWidget("orchestrator:dock", undefined);
+    runtime.setHiddenThinkingActive(ctx.ui, false);
+    runtime.detachTui();
+  });
+
+  // -- model selection ------------------------------------------------------
+
+  pi.on("model_select", async (event, ctx) => {
+    // `/orchestrator on|off` drives setModel itself (try/finally in commands).
+    if (runtime.internalModelSwitch) return;
+
+    const state = runtime.getState();
+    const selectedVirtual = callbacks.isVirtualModel(event.model);
+
+    if (event.source === "restore") {
+      // Session_start folding is authoritative; never mutate role here.
+      syncHiddenThinking(ctx);
+      return;
+    }
+    if (event.source !== "set" && event.source !== "cycle") return;
+
+    if (selectedVirtual) {
+      const previous = event.previousModel;
+      if (previous !== undefined && !callbacks.isVirtualModel(previous)) {
+        runtime.previousModel = { provider: previous.provider, model: previous.id, effort: "" };
+      }
+      const failure = precheckFailure(await callbacks.validateActivationPreconditions(ctx));
+      if (failure !== null) {
+        // Leave the session inactive; no role entry, no dirty `message`.
+        ctx.ui.notify(failure, "warning");
+        return;
+      }
+      const config = runtime.getEffectiveConfig(ctx.cwd);
+      appendRole(
+        ctx,
+        roleData("planner", "activate", {
+          prev: null,
+          plan: null,
+          notes: null,
+          reviewRound: 0,
+          selection: selectRoute(config.planner),
+        }),
+      );
+      runtime.setHiddenThinkingActive(ctx.ui, true);
+      runtime.requestRender();
+      return;
+    }
+
+    const previous = event.previousModel;
+    const wasVirtual = previous !== undefined && callbacks.isVirtualModel(previous);
+    if (wasVirtual && state.role !== null) {
+      appendRole(
+        ctx,
+        roleData(null, "model-changed", {
+          plan: null,
+          notes: null,
+          reviewRound: state.reviewRound,
+          prev: state.role,
+          selection: { provider: event.model.provider, model: event.model.id },
+          phase: state.phase,
+          phaseSteps: state.turnSteps,
+        }),
+      );
+      runtime.setHiddenThinkingActive(ctx.ui, false);
+      runtime.requestRender();
+    }
+  });
+
+  // -- run start ------------------------------------------------------------
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    reconcile(ctx);
+    runtime.isRunning = true;
+    const warning = runtime.consumeConfigWarning();
+    if (warning !== null) ctx.ui.notify(warning, "warning");
+
+    if (runtime.pendingOff) {
+      runtime.pendingOff = false;
+      const state = runtime.getState();
+      if (state.role !== null) {
+        appendRole(
+          ctx,
+          roleData(null, "off", {
+            plan: null,
+            notes: null,
+            reviewRound: state.reviewRound,
+            prev: state.role,
+            selection: state.selection,
+            phase: state.phase,
+            phaseSteps: state.turnSteps,
+          }),
+        );
+      }
+      runtime.setHiddenThinkingActive(ctx.ui, false);
+      await callbacks.switchToPhysicalFallback(ctx);
+      return undefined;
+    }
+
+    const pendingActivate = runtime.pendingActivate;
+    runtime.pendingActivate = false;
+    let state = runtime.getState();
+    let justActivated = false;
+
+    if (state.role === null && (callbacks.isVirtualModel(ctx.model) || pendingActivate)) {
+      const failure = precheckFailure(await callbacks.validateActivationPreconditions(ctx));
+      if (failure !== null) {
+        // P1-4: warn only. Returning a `message` would write a dirty custom
+        // entry and duplicate the clear error later raised by `route()`.
+        ctx.ui.notify(failure, "warning");
+      } else {
+        // P1-1: a deferred `/orchestrator on` must switch into the virtual
+        // model BEFORE the activate entry lands. Otherwise the guard below
+        // sees a physical model and immediately writes `model-changed`.
+        const ok = pendingActivate
+          ? (await callbacks.switchToVirtualModel?.(ctx)) ?? callbacks.isVirtualModel(ctx.model)
+          : true;
+        if (!ok) return undefined;
+        const config = runtime.getEffectiveConfig(ctx.cwd);
+        appendRole(
+          ctx,
+          roleData("planner", "activate", {
+            prev: null,
+            plan: null,
+            notes: null,
+            reviewRound: 0,
+            selection: selectRoute(config.planner),
+          }),
+        );
+        runtime.setHiddenThinkingActive(ctx.ui, true);
+        justActivated = true;
+        state = runtime.getState();
+      }
+    }
+
+    if (state.role !== null && !callbacks.isVirtualModel(ctx.model)) {
+      // The model was switched away without `model_select` (e.g. a host
+      // restore). Preserve history and exit read-only for this run.
+      appendRole(
+        ctx,
+        roleData(null, "model-changed", {
+          plan: null,
+          notes: null,
+          reviewRound: state.reviewRound,
+          prev: state.role,
+          selection: null,
+          phase: state.phase,
+          phaseSteps: state.turnSteps,
+        }),
+      );
+      runtime.setHiddenThinkingActive(ctx.ui, false);
+      return undefined;
+    }
+
+    if (state.role !== null && !justActivated && event.messageType === "user") {
+      // An interrupted Executor is encoded through `prev: "executor"` on the
+      // new entry; prompts.ts `isInterrupted()` reads exactly that invariant.
+      if (state.plan === null && state.activeCard !== null && state.activeCard.kind === "phase" && !state.activeCard.closed) {
+        // P2-7: `/orchestrator on` + first user message would otherwise seal
+        // a brand-new, completely empty `activate` card before opening the
+        // real `user` card. Skip the seal for that empty shell.
+        const openCard = state.activeCard;
+        const emptyActivateCard =
+          openCard.reason === "activate" &&
+          openCard.card.replies.length === 0 &&
+          openCard.card.latestTool === null &&
+          openCard.card.asks.length === 0;
+        if (!emptyActivateCard) {
+          appendSeal(ctx, {
+            v: 1,
+            openEntryId: openCard.entryId,
+            card: buildClosedCardSnapshot(openCard.card),
+            phase: state.phase,
+            closedAt: Date.now(),
+          });
+        }
+      }
+      const config = runtime.getEffectiveConfig(ctx.cwd);
+      appendRole(
+        ctx,
+        roleData("planner", "user", {
+          plan: null,
+          notes: null,
+          reviewRound: 0,
+          prev: state.role,
+          selection: selectRoute(config.planner),
+          phase: state.phase,
+          phaseSteps: state.turnSteps,
+        }),
+      );
+    }
+
+    runtime.requestRender();
+    return undefined;
+  });
+
+  // -- per-request context --------------------------------------------------
+
+  pi.on("context_with_system", (event, ctx): ContextEventResult => {
+    reconcile(ctx);
+    const state = runtime.getState();
+    const hiddenTools = computeHiddenToolNames({
+      ownedTools: runtime.ownedTools,
+      allTools: pi.getAllTools() as ToolInfoLike[],
+      extensionSourcePath: runtime.extensionSourcePath,
+      role: state.role,
+    });
+    const rolePrompt = renderRoleSystemSection(state, limits(ctx));
+    return { messages: projectContextWithSystem(event.messages, { hiddenToolNames: hiddenTools, rolePrompt }) };
+  });
+
+  // -- per-step events ------------------------------------------------------
+
+  pi.on("turn_start", (_event, ctx) => {
+    reconcile(ctx);
+    // P0-3: lock the role for this whole step. Same-message handoffs must not
+    // retroactively promote a Planner `[handoff, write]` batch to Executor.
+    runtime.stepRole = runtime.getState().role;
+    runtime.requestRender();
+  });
+
+  pi.on("message_update", (event) => {
+    if (runtime.getState().role === null) return;
+    // P0-1: pre-register every toolCall id on the FIRST streamed frame, before
+    // InteractiveMode creates its ToolExecutionComponent (zero-flicker 0 rows).
+    for (const call of liveToolCalls(event.message)) {
+      runtime.registerMutedToolCall(call.id, call.name);
+    }
+    const streamEvent = asRecord(event.assistantMessageEvent);
+    if (streamEvent !== null && read(streamEvent, "type") === "text_delta") {
+      const delta = read(streamEvent, "delta");
+      if (typeof delta === "string") {
+        // Coalesce deltas instead of dropping them: no text is lost, but at
+        // most one repaint per 80ms reaches the card renderer.
+        pendingStreamDelta += delta;
+        const now = Date.now();
+        if (now - lastStreamPreviewAt >= STREAM_PREVIEW_INTERVAL_MS) {
+          lastStreamPreviewAt = now;
+          runtime.recordStreamDelta(pendingStreamDelta);
+          pendingStreamDelta = "";
+        }
+      }
+    }
+  });
+
+  pi.on("message_end", (event, _ctx): MessageEndEventResult | undefined => {
+    const state = runtime.getState();
+    if (state.role === null) return undefined;
+    runtime.clearStreamPreview();
+    if (event.message.role !== "assistant") {
+      // P1-4: a streamed steer / follow-up keeps the current role in place.
+      return undefined;
+    }
+    pendingStreamDelta = "";
+    const signature = assistantSignature(event.message);
+    if (projectedAssistant.has(signature)) return undefined;
+    projectedAssistant.add(signature);
+    capProjection(projectedAssistant);
+    // Reuse the fold's exact reply / activity / step logic (valid steps only:
+    // stopReason !== "error" && stopReason !== "aborted"), keyed by a live id.
+    runtime.applyCommittedEntry({
+      type: "message",
+      id: `live:assistant:${signature}`,
+      timestamp: Date.now(),
+      message: event.message,
+    });
+    runtime.clearStreamPreview();
+    return undefined;
+  });
+
+  pi.on("tool_call", (event): ToolCallEventResult | undefined => {
+    const state = runtime.getState();
+    // P1-4: fall back to the committed role when no step lock is present.
+    const effectiveRole = runtime.stepRole ?? state.role;
+
+    // Planner positive allowlist. Applies to nested (`parentToolCallId`) calls
+    // too — `plannerDenialReason` returns `string | null`, so `!== null` blocks.
+    if (effectiveRole === "planner") {
+      const denial = plannerDenialReason(event.toolName, event.input);
+      if (denial !== null) return { block: true, reason: denial };
+    }
+
+    // A foreign extension may have overwritten one of our tool names; only
+    // block tools we still own (ADR-0004 sourceInfo.path attribution).
+    if (
+      state.role === null &&
+      isStillOwnedTool(
+        event.toolName,
+        pi.getAllTools() as ToolInfoLike[],
+        runtime.ownedTools,
+        runtime.extensionSourcePath,
+      )
+    ) {
+      return {
+        block: true,
+        reason: "Orchestrator tools are only available while Orchestration is active.",
+      };
+    }
+
+    if (effectiveRole === "executor" && event.toolName === "orchestrator_handoff") {
+      return { block: true, reason: "orchestrator_handoff is only available to Planner." };
+    }
+
+    if (state.role !== null) runtime.registerMutedToolCall(event.toolCallId, event.toolName);
+    return undefined;
+  });
+
+  pi.on("tool_execution_start", (event) => {
+    if (runtime.getState().role === null) return;
+    runtime.registerMutedToolCall(event.toolCallId, event.toolName);
+    // Nested calls stay muted but must not overwrite the main card's tool row.
+    if (event.parentToolCallId === undefined) {
+      runtime.recordToolStart(event.toolCallId, event.toolName, event.args);
+    }
+  });
+
+  pi.on("tool_execution_end", (event) => {
+    const state = runtime.getState();
+    if (state.role === null) return;
+    runtime.registerMutedToolCall(event.toolCallId, event.toolName);
+
+    const result = asRecord(event.result);
+    const resultLike: ToolResultLike = {
+      toolCallId: event.toolCallId,
+      toolName: event.toolName,
+      content: result !== null ? read(result, "content") : event.result,
+      isError: event.isError,
+      details: result !== null ? read(result, "details") : undefined,
+      structuredContent: result !== null ? read(result, "structuredContent") : undefined,
+    };
+    // Failure counting follows the classifier alone: the anchored cancellation
+    // exemption (priority 1) wins even when the host reports `isError: true`.
+    const failed = isExecutorFailure(event.toolName, resultLike);
+
+    const active = state.activeCard;
+    if (active !== null && active.kind === "phase" && event.parentToolCallId === undefined && active.card.latestTool?.callId === event.toolCallId) {
+      const card = active.card;
+      const mutableCard = card as { -readonly [K in keyof PhaseCardSnapshot]: PhaseCardSnapshot[K] };
+      // P1-8: the card row still shows `failed || isError` for an exempt cancel.
+      mutableCard.latestTool = { ...card.latestTool!, status: failed || event.isError === true ? "error" : "done" };
+      mutableCard.cardRevision += 1;
+      (active as { cardRevision: number }).cardRevision += 1;
+    }
+
+    // P1-8: Planner and Executor both accumulate toolFailures; only the
+    // Executor's consecutive-failure Guardrail counter is step-role scoped.
+    if (failed) {
+      const mutable = state as MutableOrchestratorState;
+      mutable.activity = bumpActivity(state.activity, 1, 0);
+      mutable.phase = bumpActivity(state.phase, 1, 0);
+      mutable.sessionActivity = bumpActivity(state.sessionActivity, 1, 0);
+      if (runtime.stepRole === "executor") mutable.consecutiveFailures += 1;
+    } else if (runtime.stepRole === "executor") {
+      const mutable = state as MutableOrchestratorState;
+      if (mutable.consecutiveFailures !== 0) mutable.consecutiveFailures = 0;
+    }
+
+    // P1-7: `details.todos` is the authoritative array; fall back to a JSON
+    // payload embedded in the text content for externally-supplied tools.
+    if (event.toolName === "todo_write" && result !== null) {
+      const details = asRecord(read(result, "details"));
+      let todos: unknown = details === null ? undefined : read(details, "todos");
+      if (todos === undefined) {
+        const parsed = parseJsonRecord(contentText(read(result, "content")));
+        if (parsed !== null) todos = read(parsed, "todos");
+      }
+      if (todos !== undefined) runtime.recordTodoWrite(todos);
+    }
+
+    // P0-5: backfill answers for an external `ask_user_question` that never
+    // called the runtime's recordAskBatch itself.
+    if (event.toolName === "ask_user_question") {
+      const batch = askBatchFromResult(event.toolCallId, result);
+      if (batch !== null) runtime.recordAskBatch(batch);
+    }
+
+    projectedToolResults.add(event.toolCallId);
+    capProjection(projectedToolResults);
+    runtime.requestRender();
+  });
+
+  // -- step / run boundaries -----------------------------------------------
+
+  pi.on("turn_end", async (event, ctx): Promise<TurnEndEventResult | undefined> => {
+    const state = runtime.getState();
+    const config = runtime.getEffectiveConfig(ctx.cwd);
+
+    // P0-4 scheme A: a streaming `/orchestrator off` lands on this boundary,
+    // then the rest of the step finishes under the physical model naturally
+    // (no `continue: true` is returned).
+    if (runtime.pendingOff) {
+      runtime.pendingOff = false;
+      const offData = roleData(null, "off", {
+        plan: null,
+        notes: null,
+        reviewRound: state.reviewRound,
+        prev: state.role,
+        selection: state.selection,
+        phase: state.phase,
+        phaseSteps: state.turnSteps,
+      });
+      runtime.stageBoundaryTransition({ role: null, reason: "off", plan: null, notes: null });
+      runtime.setHiddenThinkingActive(ctx.ui, false);
+      await callbacks.switchToPhysicalFallback(ctx);
+      return { entries: [{ type: "custom", customType: ENTRY_ROLE, data: offData }] };
+    }
+
+    if (event.outcome !== "completed") return undefined;
+    // P0-3: never judge the Guardrail by the live `state.role`.
+    if (runtime.stepRole !== "executor") return undefined;
+
+    const byFailures = state.consecutiveFailures >= config.toolFailThreshold;
+    const bySteps = state.executorSteps >= config.executorStepCap;
+    if (!byFailures && !bySteps) return undefined;
+
+    const reason: OrchestratorReason = byFailures ? "tool-failures" : "progress";
+    const roleEntry: Partial<Omit<RoleEntryData, "v" | "role" | "reason">> = {
+      plan: state.plan,
+      notes: null,
+      reviewRound: state.reviewRound,
+      prev: "executor",
+      selection: selectRoute(config.planner),
+      phase: state.phase,
+      // P2-4: this closes the Executor phase, not the whole turn.
+      phaseSteps: state.executorSteps,
+    };
+    runtime.stageBoundaryTransition({
+      role: "planner",
+      reason,
+      plan: state.plan,
+      notes: null,
+      reviewRound: state.reviewRound,
+    });
+    const details: OrchestratorNoticeDetails = byFailures
+      ? { v: 1, kind: "tool-failures", failures: state.consecutiveFailures, reviewRound: state.reviewRound }
+      : { v: 1, kind: "progress", steps: state.executorSteps, reviewRound: state.reviewRound };
+    const content = byFailures
+      ? NOTICES.toolFailures(state.consecutiveFailures)
+      : NOTICES.progress(state.executorSteps);
+    return {
+      entries: [
+        { type: "custom", customType: ENTRY_ROLE, data: roleData("planner", reason, roleEntry) },
+        hiddenNotice(content, details),
+      ],
+      continue: true,
+    };
+  });
+
+  pi.on("agent_before_settle", (event, ctx) => {
+    reconcile(ctx);
+    if (event.outcome !== "completed") return undefined;
+    const state = runtime.getState();
+    if (
+      state.role === null ||
+      runtime.pendingOff ||
+      ctx.hasPendingMessages() ||
+      !callbacks.isVirtualModel(ctx.model)
+    ) {
+      return undefined;
+    }
+    const config = runtime.getEffectiveConfig(ctx.cwd);
+
+    if (state.role === "executor") {
+      // P0-3: `reviewRound` is incremented ONLY by `orchestrator_handoff` when
+      // Planner sends the work back. A normal Executor -> Review transition
+      // keeps the current round.
+      const reviewRound = state.reviewRound;
+      runtime.stageBoundaryTransition({
+        role: "planner",
+        reason: "review",
+        plan: state.plan,
+        notes: null,
+        reviewRound,
+      });
+      return {
+        entries: [
+          {
+            type: "custom",
+            customType: ENTRY_ROLE,
+            data: roleData(
+              "planner",
+              "review",
+              {
+                plan: state.plan,
+                notes: null,
+                reviewRound,
+                prev: "executor",
+                selection: selectRoute(config.planner),
+                phase: state.phase,
+                phaseSteps: state.executorSteps,
+              }
+            ),
+          },
+          hiddenNotice(NOTICES.review, { v: 1, kind: "review", reviewRound }),
+        ],
+        continue: true,
+      };
+    }
+
+    if (state.plan !== null && state.reason !== "done") {
+      const durationMs =
+        state.turnStartedAt === null || state.turnStartedAt <= 0
+          ? undefined
+          : Math.max(0, Date.now() - state.turnStartedAt);
+      runtime.stageBoundaryTransition({
+        role: "planner",
+        reason: "done",
+        plan: state.plan,
+        notes: state.notes,
+        reviewRound: state.reviewRound,
+      });
+      return {
+        entries: [
+          {
+            type: "custom",
+            customType: ENTRY_ROLE,
+            data: roleData(
+              "planner",
+              "done",
+              {
+                plan: state.plan,
+                notes: state.notes,
+                reviewRound: state.reviewRound,
+                prev: "planner",
+                selection: selectRoute(config.planner),
+                phase: state.activity,
+                phaseSteps: state.turnSteps,
+                aborted: false,
+                ...(durationMs !== undefined ? { durationMs } : {}),
+                summary: capText(state.lastStepText, SUMMARY_MAX_CHARS),
+              }
+            ),
+          },
+        ],
+        continue: false,
+      };
+    }
+
+    if (state.plan === null && state.activeCard !== null && state.activeCard.kind === "phase") {
+      const seal: PhaseSealEntryData = {
+        v: 1,
+        openEntryId: state.activeCard.entryId,
+        card: buildClosedCardSnapshot(state.activeCard.card),
+        phase: state.phase,
+        closedAt: Date.now(),
+      };
+      runtime.stageBoundaryTransition({
+        role: "planner",
+        reason: state.reason,
+        plan: null,
+        notes: null,
+      });
+      return {
+        entries: [{ type: "custom", customType: ENTRY_PHASE_SEAL, data: seal }],
+        continue: false,
+      };
+    }
+
+    return undefined;
+  });
+
+  pi.on("agent_settled", async (event, ctx) => {
+    reconcile(ctx);
+    runtime.isRunning = false;
+    runtime.cleanupTimers();
+    // P1-8: an aborted run must not leave a stale stream preview on the card.
+    runtime.clearStreamPreview();
+    runtime.requestRender();
+
+    // P0-4 absolute fallback: abort/error may skip turn_end entirely.
+    if (runtime.pendingOff) {
+      runtime.pendingOff = false;
+      const state = runtime.getState();
+      if (state.role !== null) {
+        appendRole(
+          ctx,
+          roleData(null, "off", {
+            plan: null,
+            notes: null,
+            reviewRound: state.reviewRound,
+            prev: state.role,
+            selection: state.selection,
+            phase: state.phase,
+            phaseSteps: state.turnSteps,
+          }),
+        );
+      }
+      runtime.setHiddenThinkingActive(ctx.ui, false);
+      await callbacks.switchToPhysicalFallback(ctx);
+    }
+
+    const state = runtime.getState();
+    if (
+      event.aborted &&
+      state.role === "planner" &&
+      state.plan !== null &&
+      state.reason !== "done" &&
+      !runtime.pendingOff
+    ) {
+      const config = runtime.getEffectiveConfig(ctx.cwd);
+      const durationMs =
+        state.turnStartedAt === null || state.turnStartedAt <= 0
+          ? undefined
+          : Math.max(0, Date.now() - state.turnStartedAt);
+      appendRole(
+        ctx,
+        roleData(
+          "planner",
+          "done",
+          {
+            plan: state.plan,
+            notes: state.notes,
+            reviewRound: state.reviewRound,
+            prev: "planner",
+            selection: selectRoute(config.planner),
+            phase: state.activity,
+            phaseSteps: state.turnSteps,
+            aborted: true,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            summary: capText(NOTICES.abortedSummary, SUMMARY_MAX_CHARS),
+          }
+        ),
+      );
+    }
+  });
+
+  // P1-10: `agent_end` fires even when `_prepareRun()` throws after
+  // `before_agent_start` (in which case `agent_settled` never fires). This is
+  // the safety net that stops the running flag, spinner timer and preview.
+  pi.on("agent_end", () => {
+    runtime.isRunning = false;
+    runtime.stepRole = null;
+    runtime.cleanupTimers();
+    runtime.clearStreamPreview();
+    runtime.requestRender();
+  });
+
+  // `session_before_compact` is intentionally NOT registered: Pi 1.5.2's
+  // public result type only allows { cancel?, compaction? }, never custom
+  // instructions. Compaction stays on the default `direct` -> Planner route.
+  // `entry_appended` is intentionally NOT subscribed (P0-2): not a public
+  // ExtensionEvent.
+}

@@ -1,0 +1,188 @@
+# Release: publish to npm + create the GitHub Release when a v* tag is pushed.
+#
+# Hardening policy:
+#   - the tag is the single source of truth: it must be strict semver and its
+#     version must match package.json exactly (no silent version stamping)
+#   - gates (typecheck / test / smoke / pack & unpack) run before any publish
+#   - npm publish is idempotent: skip if the version is already visible on npm;
+#     known lost-response failures (PUT landed, follow-up 403/404) degrade to a
+#     warning and are settled by the post-publish verification, not the exit code
+#   - post-publish: `npm view` must SEE the exact version (poll up to ~5 min)
+#   - only the upstream repo publishes; the release job never re-runs publish
+#
+# If the GitHub Release step fails after a successful publish, re-run only the
+# `release` job — the publish is never repeated.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  PI_HOST_VERSION: "1.5.2"
+
+jobs:
+  publish:
+    name: Gate & Publish
+    if: github.repository == 'fan56/pi-orchestrator'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # npm provenance (OIDC)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          cache: npm
+
+      - name: Strict tag-version check
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-.+)?$'; then
+            echo "::error::tag '$TAG' is not strict semver (expected vMAJOR.MINOR.PATCH[-suffix])"
+            exit 1
+          fi
+          TAG_VERSION="${TAG#v}"
+          PKG="$(node -p "require('./package.json').name")"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::tag version '$TAG_VERSION' != package.json version '$PKG_VERSION'"
+            exit 1
+          fi
+          echo "PKG=$PKG" >> "$GITHUB_ENV"
+          echo "TAG_VERSION=$TAG_VERSION" >> "$GITHUB_ENV"
+          echo "publishing ${PKG}@${TAG_VERSION} (tag ${TAG})"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Assert zero host pollution in this package
+        run: test ! -d node_modules/@earendil-works && test ! -d node_modules/typebox
+
+      - name: Install host externally
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pi-host" --no-audit --no-fund \
+            "@earendil-works/pi-coding-agent@${PI_HOST_VERSION}"
+          echo "PI_CODING_AGENT_PKG_DIR=$RUNNER_TEMP/pi-host/node_modules/@earendil-works/pi-coding-agent" >> "$GITHUB_ENV"
+
+      - name: Gate (typecheck / test / smoke)
+        run: |
+          npm run typecheck
+          npm test
+          npm run smoke
+
+      - name: Pack & unpack smoke test
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pack" "$RUNNER_TEMP/unpacked"
+          TARBALL=$(npm pack --pack-destination "$RUNNER_TEMP/pack" | tail -n 1)
+          echo "tarball: $TARBALL"
+          LIST=$(tar -tzf "$RUNNER_TEMP/pack/$TARBALL")
+
+          for entry in package/index.ts package/src/ package/package.json package/README.md package/LICENSE; do
+            if printf '%s\n' "$LIST" | grep -Fq "$entry"; then
+              echo "ok: tarball contains $entry"
+            else
+              echo "::error::tarball is missing required entry $entry"
+              exit 1
+            fi
+          done
+
+          for entry in package/test/ package/docs/ package/.npmrc package/node_modules/ package/tsconfig.json; do
+            if printf '%s\n' "$LIST" | grep -Fq "$entry"; then
+              echo "::error::tarball must not contain $entry"
+              exit 1
+            else
+              echo "ok: tarball excludes $entry"
+            fi
+          done
+
+          tar -xzf "$RUNNER_TEMP/pack/$TARBALL" -C "$RUNNER_TEMP/unpacked"
+          PI_SMOKE_EXT_DIR="$RUNNER_TEMP/unpacked/package" SMOKE_ONLY=A node test/smoke/smoke.mjs
+
+      - name: Publish to npm (idempotent)
+        run: |
+          set -euo pipefail
+          case "$TAG_VERSION" in
+            *-alpha.*) NPM_TAG="alpha" ;;
+            *-*) NPM_TAG="next" ;;
+            *) NPM_TAG="latest" ;;
+          esac
+          echo "npm dist-tag: ${NPM_TAG}"
+          REGISTRY="https://registry.npmjs.org"
+
+          if npm view "${PKG}@${TAG_VERSION}" version --registry="$REGISTRY" >/dev/null 2>&1; then
+            echo "::notice::${PKG}@${TAG_VERSION} is already on npm — skipping publish"
+            exit 0
+          fi
+
+          set +e
+          PUB_OUT="$(npm publish --access public --provenance --tag "$NPM_TAG" 2>&1)"
+          PUB_RC=$?
+          set -e
+          printf '%s\n' "$PUB_OUT"
+
+          # npm has a known lost-response failure: the PUT lands but the
+          # follow-up response is 403/404. npm versions are immutable, so a
+          # second publish can never succeed — let the verify step decide.
+          # Any auth/other failure is fatal here.
+          if [ "$PUB_RC" -ne 0 ] && printf '%s' "$PUB_OUT" | grep -qiE 'cannot publish over|E403|E404'; then
+            echo "::warning::publish errored but may have landed (npm lost-response) — post-publish verification decides"
+            exit 0
+          fi
+          exit "$PUB_RC"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Verify the publish actually landed
+        run: |
+          set -euo pipefail
+          REGISTRY="https://registry.npmjs.org"
+          for attempt in $(seq 1 30); do
+            VISIBLE="$(npm view "${PKG}@${TAG_VERSION}" version --registry="$REGISTRY" 2>/dev/null || true)"
+            if [ "$VISIBLE" = "$TAG_VERSION" ]; then
+              echo "verified: ${PKG}@${TAG_VERSION} is visible on the registry (attempt ${attempt})"
+              exit 0
+            fi
+            echo "attempt ${attempt}: not visible yet (got '${VISIBLE}'); waiting 10s"
+            sleep 10
+          done
+          echo "::error::publish reported success but npm view never saw ${PKG}@${TAG_VERSION} — inspect the registry manually"
+          exit 1
+
+  release:
+    name: Create GitHub Release
+    needs: publish
+    if: github.repository == 'fan56/pi-orchestrator'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create GitHub Release (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::notice::GitHub Release $GITHUB_REF_NAME already exists — skipping"
+            exit 0
+          fi
+          FLAGS=""
+          case "$GITHUB_REF_NAME" in
+            *-*) FLAGS="--prerelease" ;;
+          esac
+          # shellcheck disable=SC2086
+          gh release create "$GITHUB_REF_NAME" --generate-notes $FLAGS

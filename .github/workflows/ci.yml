@@ -1,0 +1,116 @@
+# CI: reproducible install from the lockfile, assert the host closure is NOT
+# pulled into this package's node_modules, then install the host externally and
+# run every gate the package declares (typecheck / test / smoke). The pack &
+# unpack step proves the published tarball is self-contained by running a smoke
+# test against the unpacked package rather than the checkout.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PI_HOST_VERSION: "1.5.2"
+
+jobs:
+  check:
+    name: Check & Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Assert zero host pollution in this package
+        run: test ! -d node_modules/@earendil-works && test ! -d node_modules/typebox
+
+      - name: Install host externally
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pi-host" --no-audit --no-fund \
+            "@earendil-works/pi-coding-agent@${PI_HOST_VERSION}"
+          echo "PI_CODING_AGENT_PKG_DIR=$RUNNER_TEMP/pi-host/node_modules/@earendil-works/pi-coding-agent" >> "$GITHUB_ENV"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Smoke
+        run: npm run smoke
+
+      - name: Pack & unpack smoke test
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pack" "$RUNNER_TEMP/unpacked"
+          TARBALL=$(npm pack --pack-destination "$RUNNER_TEMP/pack" | tail -n 1)
+          echo "tarball: $TARBALL"
+          LIST=$(tar -tzf "$RUNNER_TEMP/pack/$TARBALL")
+
+          for entry in package/index.ts package/src/ package/package.json package/README.md package/LICENSE; do
+            if printf '%s\n' "$LIST" | grep -Fq "$entry"; then
+              echo "ok: tarball contains $entry"
+            else
+              echo "::error::tarball is missing required entry $entry"
+              exit 1
+            fi
+          done
+
+          for entry in package/test/ package/docs/ package/.npmrc package/node_modules/ package/tsconfig.json; do
+            if printf '%s\n' "$LIST" | grep -Fq "$entry"; then
+              echo "::error::tarball must not contain $entry"
+              exit 1
+            else
+              echo "ok: tarball excludes $entry"
+            fi
+          done
+
+          tar -xzf "$RUNNER_TEMP/pack/$TARBALL" -C "$RUNNER_TEMP/unpacked"
+          PI_SMOKE_EXT_DIR="$RUNNER_TEMP/unpacked/package" SMOKE_ONLY=A node test/smoke/smoke.mjs
+
+  host-latest-compat:
+    name: Host @latest compatibility probe (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install host @latest externally
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pi-host" --no-audit --no-fund \
+            "@earendil-works/pi-coding-agent@latest"
+          echo "PI_CODING_AGENT_PKG_DIR=$RUNNER_TEMP/pi-host/node_modules/@earendil-works/pi-coding-agent" >> "$GITHUB_ENV"
+
+      - name: Typecheck, test, smoke
+        run: |
+          npm run typecheck
+          npm test
+          npm run smoke

@@ -1,0 +1,46 @@
+{
+  "name": "@aiwayds/pi-orchestrator",
+  "version": "0.1.0",
+  "description": "Planner/Executor dual-phase orchestrator extension for pi coding agent, inspired by Google Antigravity's Orchestrator.",
+  "license": "MIT",
+  "author": "fan56",
+  "keywords": ["pi-package", "pi-extension", "pi-coding-agent", "orchestrator", "antigravity", "tui"],
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "files": ["index.ts", "src", "README.md", "LICENSE"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fan56/pi-orchestrator.git"
+  },
+  "homepage": "https://github.com/fan56/pi-orchestrator#readme",
+  "bugs": {
+    "url": "https://github.com/fan56/pi-orchestrator/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "typebox": "*"
+  },
+  "scripts": {
+    "typecheck": "node scripts/typecheck.mjs",
+    "test:unit": "node --import ./test/register-host-loader.mjs --test test/unit/*.test.ts",
+    "test:integration": "node --import ./test/register-host-loader.mjs --test test/integration/*.test.ts",
+    "test": "npm run test:unit && npm run test:integration",
+    "smoke": "SMOKE_ONLY=A,B,review,ask,guard,config node test/smoke/smoke.mjs",
+    "smoke:pty": "SMOKE_ONLY=C node test/smoke/smoke.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3"
+  }
+}
