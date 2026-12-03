@@ -194,7 +194,7 @@ function createShellComponent(
   state: FoldRenderState,
 ): Component {
   return {
-    render(width: number): string[] {
+    render(width: number): ReturnType<Component["render"]> {
       if (runtime.isToolCallMuted(ctx.toolCallId) && !state.hasImage) return [];
       return state.container === undefined ? [] : state.container.render(width);
     },

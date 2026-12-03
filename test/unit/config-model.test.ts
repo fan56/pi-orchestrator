@@ -337,13 +337,15 @@ test("ConfigStore.load caches on mtimeMs+size and reloads when the file changes"
   const store = new ConfigStore(configPath);
   const file = baseConfig();
   writeFileSync(configPath, JSON.stringify(file));
+  // Pin mtime to whole seconds to avoid Node 22 libuv microsecond truncation.
+  const pinnedSeconds = 1_700_000_000;
+  utimesSync(configPath, pinnedSeconds, pinnedSeconds);
   const first = store.load();
   assert.equal(first.config.maxReviewRounds, 2);
 
   const before = statSync(configPath);
   writeFileSync(configPath, JSON.stringify({ ...file, maxReviewRounds: 5 }));
-  // utimesSync numbers are seconds; divide by 1000 to restore exact mtimeMs.
-  utimesSync(configPath, before.mtimeMs / 1000, before.mtimeMs / 1000);
+  utimesSync(configPath, pinnedSeconds, pinnedSeconds);
   assert.equal(statSync(configPath).mtimeMs, before.mtimeMs);
   const cached = store.load();
   assert.equal(cached.config.maxReviewRounds, 2);
@@ -355,7 +357,7 @@ test("ConfigStore.load caches on mtimeMs+size and reloads when the file changes"
     planner: { provider: "other", model: "longer-model-name", effort: "low" },
   };
   writeFileSync(configPath, JSON.stringify(changed));
-  const laterSeconds = (before.mtimeMs + 10_000) / 1000;
+  const laterSeconds = pinnedSeconds + 10;
   utimesSync(configPath, laterSeconds, laterSeconds);
   const reloaded = store.load();
   assert.equal(reloaded.config.planner.provider, "other");
