@@ -72,8 +72,13 @@ function routeLabel(route: RouteConfig): string {
 
 function showCacheMissNoticesEnabled(pi: ExtensionAPI): boolean {
   try {
-    const settings = pi.getSettings() as unknown as Record<string, unknown> | undefined;
-    return asRecord(settings)?.showCacheMissNotices === true;
+    const settings = asRecord(pi.getSettings() as unknown);
+    if (settings === null) return false;
+    // pi 1.6.1+ / 1.7.0 moved this setting to `notices.cacheMisses` and drop
+    // the legacy key; 1.5.2 still uses `showCacheMissNotices`.
+    const cacheMisses = asRecord(settings.notices)?.cacheMisses;
+    if (typeof cacheMisses === "boolean") return cacheMisses;
+    return settings.showCacheMissNotices === true;
   } catch {
     return false;
   }

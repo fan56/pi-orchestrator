@@ -13,6 +13,7 @@
  *   - `git_inspect` truncation and path-escape hardening
  *   - single-field config degradation and warning de-duplication
  *   - anchored `isExecutorFailure` cancellation exemption
+ *   - cache-miss notice setting migration (pi 1.5.2 vs 1.6.1+ / 1.7.0)
  *
  * Every test owns one harness and disposes it in `finally`. No source file is
  * touched; every observation goes through the public harness surface, the
@@ -1125,5 +1126,53 @@ test("isError:true cancellations and abort.test.ts failures keep the live counte
     );
   } finally {
     failing.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. Cache-miss notice settings migration (pi 1.5.2 -> 1.6.1+ / 1.7.0)
+// ---------------------------------------------------------------------------
+
+function setHarnessSettings(harness: MockPiHarness, settings: Record<string, unknown>): void {
+  const api = harness.pi as unknown as { getSettings: () => Record<string, unknown> };
+  api.getSettings = () => settings;
+}
+
+async function statusAfterSettings(harness: MockPiHarness): Promise<string> {
+  await harness.dispatchSessionStart();
+  await harness.runCommand("orchestrator", "status");
+  return harness.notifications.filter((notice) => /Planner route:/.test(notice.message)).at(-1)?.message ?? "";
+}
+
+test("/orchestrator status reads pi 1.7.0 notices.cacheMisses=true", async () => {
+  const harness = setup().harness;
+  try {
+    setHarnessSettings(harness, { notices: { cacheMisses: true } });
+    const status = await statusAfterSettings(harness);
+    assert.match(status, /Cache-miss notices are enabled/);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("/orchestrator status still honours the pi 1.5.2 showCacheMissNotices key", async () => {
+  const harness = setup().harness;
+  try {
+    setHarnessSettings(harness, { showCacheMissNotices: true });
+    const status = await statusAfterSettings(harness);
+    assert.match(status, /Cache-miss notices are enabled/);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("notices.cacheMisses=false wins over a legacy showCacheMissNotices=true", async () => {
+  const harness = setup().harness;
+  try {
+    setHarnessSettings(harness, { notices: { cacheMisses: false }, showCacheMissNotices: true });
+    const status = await statusAfterSettings(harness);
+    assert.match(status, /Model switches may show cache-miss notices/);
+  } finally {
+    harness.dispose();
   }
 });

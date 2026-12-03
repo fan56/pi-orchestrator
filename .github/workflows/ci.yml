@@ -17,18 +17,21 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  PI_HOST_VERSION: "1.5.2"
-
 jobs:
   check:
-    name: Check & Test (Node ${{ matrix.node-version }})
+    name: Check & Test (Node ${{ matrix.node-version }}, pi@${{ matrix.pi-host-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        node-version: [22, 24]
+        include:
+          - node-version: 22
+            pi-host-version: "1.7.0"
+          - node-version: 24
+            pi-host-version: "1.7.0"
+          - node-version: 22
+            pi-host-version: "1.5.2"
     steps:
       - uses: actions/checkout@v4
 
@@ -46,7 +49,7 @@ jobs:
       - name: Install host externally
         run: |
           npm install --prefix "$RUNNER_TEMP/pi-host" --no-audit --no-fund \
-            "@earendil-works/pi-coding-agent@${PI_HOST_VERSION}"
+            "@earendil-works/pi-coding-agent@${{ matrix.pi-host-version }}"
           echo "PI_CODING_AGENT_PKG_DIR=$RUNNER_TEMP/pi-host/node_modules/@earendil-works/pi-coding-agent" >> "$GITHUB_ENV"
 
       - name: Typecheck
@@ -107,7 +110,9 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/pi-host" --no-audit --no-fund \
             "@earendil-works/pi-coding-agent@latest"
-          echo "PI_CODING_AGENT_PKG_DIR=$RUNNER_TEMP/pi-host/node_modules/@earendil-works/pi-coding-agent" >> "$GITHUB_ENV"
+          PI_CODING_AGENT_PKG_DIR="$RUNNER_TEMP/pi-host/node_modules/@earendil-works/pi-coding-agent"
+          echo "PI_CODING_AGENT_PKG_DIR=$PI_CODING_AGENT_PKG_DIR" >> "$GITHUB_ENV"
+          echo "installed pi host version: $(node -p "require('$PI_CODING_AGENT_PKG_DIR/package.json').version")"
 
       - name: Typecheck, test, smoke
         run: |

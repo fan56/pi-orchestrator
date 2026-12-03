@@ -107,23 +107,51 @@ function section(title) {
   process.stdout.write(`\n=== ${title} ===\n`);
 }
 
-const ORCHESTRATOR_CONFIG = {
-  version: 1,
-  enabled: true,
-  workspaceScoped: true,
-  planner: { provider: "openai", model: "gpt-4", effort: "" },
-  executor: { provider: "anthropic", model: "claude-fable-5", effort: "" },
-  executorStepCap: 30,
-  toolFailThreshold: 2,
-  maxReviewRounds: 2,
-  workspaces: {},
+// Physical model ids move across host releases (openai/gpt-4 was removed in
+// 1.7.0). Proof B therefore resolves its routes from the live model catalog
+// instead of pinning them. These preferences are tried in order; if none match,
+// the first physical model exposed by the provider is used.
+const SMOKE_PREFERRED_MODELS = {
+  openai: ["gpt-4o", "gpt-5", "gpt-4.1", "gpt-4"],
+  anthropic: ["claude-sonnet-4-5", "claude-opus-4-6", "claude-fable-5"],
 };
+
+/** Pick a real (non-virtual) chat model for `provider` from the host catalog. */
+function pickSmokeModel(modelRuntime, provider, preferredIds) {
+  const physical = (modelRuntime.getModels(provider) ?? [])
+    .filter((model) => model.api !== "pi-virtual");
+  if (physical.length === 0) {
+    throw new Error(`[smoke] no physical "${provider}" models found in the host model catalog`);
+  }
+  for (const id of preferredIds) {
+    const match = physical.find((model) => model.id === id);
+    if (match !== undefined) return match;
+  }
+  return physical[0];
+}
+
+/** Build a valid orchestrator config from two concrete physical models. */
+function makeOrchestratorConfig(plannerModel, executorModel) {
+  return {
+    version: 1,
+    enabled: true,
+    workspaceScoped: true,
+    planner: { provider: plannerModel.provider, model: plannerModel.id, effort: "" },
+    executor: { provider: executorModel.provider, model: executorModel.id, effort: "" },
+    executorStepCap: 30,
+    toolFailThreshold: 2,
+    maxReviewRounds: 2,
+    workspaces: {},
+  };
+}
 
 const SMOKE_PLAN = "# WP16 smoke task\n\n## Goal\nCreate one file in the temp repository.\n\n## Steps\n1. Write the output file.\n\n## Verification\n1. Confirm the file exists.";
 
-function makeAgentDir(prefix, config = ORCHESTRATOR_CONFIG) {
+function makeAgentDir(prefix, config) {
   const dir = mkdtempSync(join(ROOT, `${prefix}-`));
-  writeFileSync(join(dir, "pi-orchestrator.json"), `${JSON.stringify(config, null, 2)}\n`);
+  if (config !== undefined) {
+    writeFileSync(join(dir, "pi-orchestrator.json"), `${JSON.stringify(config, null, 2)}\n`);
+  }
   return dir;
 }
 
@@ -261,7 +289,13 @@ function rpcRun(agentDir, extraExtensions) {
 
 async function proofA() {
   section("Proof A — real pi CLI (--mode rpc) load, catalog, sibling coexistence");
-  const single = await rpcRun(makeAgentDir("rpc-single"), []);
+  // Self-contained config: Proof A checks load/catalog/commands only and never
+  // resolves routes against the host model catalog.
+  const rpcConfig = makeOrchestratorConfig(
+    { provider: "smoke", id: "planner-smoke" },
+    { provider: "smoke", id: "executor-smoke" },
+  );
+  const single = await rpcRun(makeAgentDir("rpc-single", rpcConfig), []);
 
   const clean = (result) =>
     !/(error|warning|failed|peerDependencies)/i.test(result.stderr) &&
@@ -276,7 +310,7 @@ async function proofA() {
   expect("A4 /orchestrator status responds normally over RPC", Boolean(statusNotice), statusNotice?.message?.split("\n")[0] ?? "no notify event");
 
   if (SIBLINGS.length > 0) {
-    const multi = await rpcRun(makeAgentDir("rpc-multi"), SIBLINGS);
+    const multi = await rpcRun(makeAgentDir("rpc-multi", rpcConfig), SIBLINGS);
     expect("A5 four siblings + orchestrator load together with zero stderr errors/warnings", multi.exitCode === 0 && clean(multi), `exit=${multi.exitCode} stderr=${JSON.stringify(multi.stderr.slice(0, 300))}`);
     const multiModels = multi.byId.get("models")?.data?.models ?? [];
     const multiCommands = multi.byId.get("commands")?.data?.commands ?? [];
@@ -389,7 +423,10 @@ function foldFingerprint(fold) {
 
 /** Shared setup for the additional B scenarios (same engine, different script). */
 async function createScopedSession(prefix, options = {}) {
-  const agentDir = makeAgentDir(prefix, options.config);
+  // Create the directory first; the config is written below, after the model
+  // runtime exists and physical routes have been resolved, but before any
+  // extension is loaded so DefaultResourceLoader.reload() sees it on disk.
+  const agentDir = makeAgentDir(prefix);
   const cwd = initTempRepo(`${prefix}-repo`);
   process.env.PI_CODING_AGENT_DIR = agentDir;
 
@@ -404,6 +441,13 @@ async function createScopedSession(prefix, options = {}) {
   });
   await modelRuntime.setRuntimeApiKey("openai", "smoke-only-no-network");
   await modelRuntime.setRuntimeApiKey("anthropic", "smoke-only-no-network");
+
+  const plannerModel = pickSmokeModel(modelRuntime, "openai", SMOKE_PREFERRED_MODELS.openai);
+  const executorModel = pickSmokeModel(modelRuntime, "anthropic", SMOKE_PREFERRED_MODELS.anthropic);
+  if (`${plannerModel.provider}/${plannerModel.id}` === `${executorModel.provider}/${executorModel.id}`) {
+    throw new Error("[smoke] planner and executor resolved to the same physical model");
+  }
+  writeFileSync(join(agentDir, "pi-orchestrator.json"), `${JSON.stringify(makeOrchestratorConfig(plannerModel, executorModel), null, 2)}\n`);
 
   const outbound = [];
   const generatedCalls = [];
@@ -465,7 +509,6 @@ async function createScopedSession(prefix, options = {}) {
   await loader.reload();
   const loadResult = loader.getExtensions();
   const sessionManager = sdk.SessionManager.create(cwd);
-  const plannerModel = modelRuntime.getModel("openai", "gpt-4");
   const { session } = await sdk.createAgentSession({
     cwd,
     agentDir,
@@ -525,6 +568,17 @@ async function proofB() {
   });
   await modelRuntime.setRuntimeApiKey("openai", "smoke-only-no-network");
   await modelRuntime.setRuntimeApiKey("anthropic", "smoke-only-no-network");
+
+  // Resolve physical routes before the loader reloads extensions so the config
+  // on disk is authoritative and the assertions below use the same real models.
+  const plannerModel = pickSmokeModel(modelRuntime, "openai", SMOKE_PREFERRED_MODELS.openai);
+  const executorModel = pickSmokeModel(modelRuntime, "anthropic", SMOKE_PREFERRED_MODELS.anthropic);
+  const plannerLabel = `${plannerModel.provider}/${plannerModel.id}`;
+  const executorLabel = `${executorModel.provider}/${executorModel.id}`;
+  if (plannerLabel === executorLabel) {
+    throw new Error("[smoke] planner and executor resolved to the same physical model");
+  }
+  writeFileSync(join(agentDir, "pi-orchestrator.json"), `${JSON.stringify(makeOrchestratorConfig(plannerModel, executorModel), null, 2)}\n`);
 
   // Deterministic driver: only the network call is stubbed; every other piece
   // (AgentSession, DefaultResourceLoader, extension hooks, tools, git exec,
@@ -631,7 +685,6 @@ async function proofB() {
   expect("B0 real DefaultResourceLoader loads index.ts with zero errors", loadResult.errors.length === 0 && loadResult.extensions.some((ext) => ext.path === join(REPO, "index.ts")), `errors=${JSON.stringify(loadResult.errors.slice(0, 2))}`);
 
   const sessionManager = sdk.SessionManager.create(cwd);
-  const plannerModel = modelRuntime.getModel("openai", "gpt-4");
   const { session } = await sdk.createAgentSession({
     cwd,
     agentDir,
@@ -669,7 +722,7 @@ async function proofB() {
   await waitForIdle();
   const before = outbound[0] ?? {};
   const ORCH_TOOLS = ["orchestrator_handoff", "git_inspect", "todo_write", "ask_user_question"];
-  expect("b1 inactive outbound tools expose none of the four orchestrator tools", before.model === "openai/gpt-4" && !before.roleSection && ORCH_TOOLS.every((tool) => !(before.tools ?? []).includes(tool)), `model=${before.model} tools=${JSON.stringify(before.tools)}`);
+  expect("b1 inactive outbound tools expose none of the four orchestrator tools", before.model === plannerLabel && !before.roleSection && ORCH_TOOLS.every((tool) => !(before.tools ?? []).includes(tool)), `model=${before.model} tools=${JSON.stringify(before.tools)}`);
 
   // Activate through the real model_select path.
   const virtualModel = modelRuntime.getModel("orchestrator", "orchestrator");
@@ -681,7 +734,7 @@ async function proofB() {
   await session.waitForIdle?.();
 
   const plannerFirst = outbound.find((entry) => entry.roleSection.includes("## Your role: PLANNER") && entry.index > 0);
-  expect("b2 Planner first step routes to Planner physical model with role prompt and all 4 tools", Boolean(plannerFirst) && plannerFirst.model === "openai/gpt-4" && ORCH_TOOLS.every((tool) => plannerFirst.tools.includes(tool)), JSON.stringify(plannerFirst ?? {}));
+  expect("b2 Planner first step routes to Planner physical model with role prompt and all 4 tools", Boolean(plannerFirst) && plannerFirst.model === plannerLabel && ORCH_TOOLS.every((tool) => plannerFirst.tools.includes(tool)), JSON.stringify(plannerFirst ?? {}));
 
   if (process.env.SMOKE_DEBUG === "1") {
     process.stdout.write("DEBUG outbound steps:\n");
@@ -719,7 +772,7 @@ async function proofB() {
   expect("b5 concurrent [handoff, write] in one reply: handoff succeeds, same-batch write stays blocked", Boolean(handoffResult && handoffResult.isError !== true && /Handoff accepted/i.test(textOf(handoffResult)) && sameReplyWrite && resultFor(sameReplyWrite.id)?.isError === true), `handoff=${textOf(handoffResult).slice(0, 120)}`);
 
   const executorStep = outbound.find((entry) => entry.roleSection.includes("## Your role: EXECUTOR"));
-  expect("b6a next step auto-routes to Executor physical model and hides orchestrator_handoff", Boolean(executorStep) && executorStep.model === "anthropic/claude-fable-5" && !executorStep.tools.includes("orchestrator_handoff"), JSON.stringify(executorStep ?? {}));
+  expect("b6a next step auto-routes to Executor physical model and hides orchestrator_handoff", Boolean(executorStep) && executorStep.model === executorLabel && !executorStep.tools.includes("orchestrator_handoff"), JSON.stringify(executorStep ?? {}));
   expect("b6b Executor todo_write + write succeed on the real filesystem", existsSync(join(cwd, "executor-output.txt")) && readFileSync(join(cwd, "executor-output.txt"), "utf8").includes("written by the real write tool") && generatedCalls.some((call) => call.name === "todo_write" && call.role === "executor") && generatedCalls.some((call) => call.name === "write" && call.role === "executor" && resultFor(call.id)?.isError !== true) && existsSync(join(cwd, "planner-illegal.txt")) === false && existsSync(join(cwd, "planner-illegal-2.txt")) === false);
   const roleReasons = branch
     .filter((entry) => entry.type === "custom" && entry.customType === "orchestrator:role")
@@ -972,15 +1025,21 @@ async function proofBConfig() {
   const { ConfigStore } = await import(pathToFileURL(join(REPO, "src/infra/config-store.ts")).href);
   const { createSessionRuntime } = await import(pathToFileURL(join(REPO, "src/runtime/session-runtime.ts")).href);
 
-  const agentDir = makeAgentDir("sdk-config");
+  // Self-contained: this proof only exercises ConfigStore disk I/O and
+  // per-field degradation, so it must not depend on the host model catalog.
+  const config = makeOrchestratorConfig(
+    { provider: "openai", id: "local-planner" },
+    { provider: "anthropic", id: "local-executor" },
+  );
+  const agentDir = makeAgentDir("sdk-config", config);
   const configPath = join(agentDir, "pi-orchestrator.json");
-  const withBadField = { ...ORCHESTRATOR_CONFIG, executorStepCap: 999 };
+  const withBadField = { ...config, executorStepCap: 999 };
   writeFileSync(configPath, `${JSON.stringify(withBadField, null, 2)}\n`);
 
   const store = new ConfigStore(configPath);
   const loaded = store.load();
   const backupsForField = (await import("node:fs")).readdirSync(agentDir).filter((name) => name.includes(".corrupt-"));
-  expect("B-config-a out-of-range single field keeps routes and creates no backup", loaded.config.planner.provider === "openai" && loaded.config.planner.model === "gpt-4" && loaded.config.executor.provider === "anthropic" && loaded.config.executor.model === "claude-fable-5" && loaded.config.executorStepCap === 30 && backupsForField.length === 0, `planner=${JSON.stringify(loaded.config.planner)} executor=${JSON.stringify(loaded.config.executor)} cap=${loaded.config.executorStepCap} backups=${backupsForField.length}`);
+  expect("B-config-a out-of-range single field keeps routes and creates no backup", loaded.config.planner.provider === "openai" && loaded.config.planner.model === "local-planner" && loaded.config.executor.provider === "anthropic" && loaded.config.executor.model === "local-executor" && loaded.config.executorStepCap === 30 && backupsForField.length === 0, `planner=${JSON.stringify(loaded.config.planner)} executor=${JSON.stringify(loaded.config.executor)} cap=${loaded.config.executorStepCap} backups=${backupsForField.length}`);
   expect("B-config-b out-of-range single field emits exactly one warning", typeof loaded.warning === "string" && loaded.warning.includes("executorStepCap"), `warning=${JSON.stringify(loaded.warning ?? null)}`);
 
   const runtime = createSessionRuntime({ configStore: store });
@@ -1185,11 +1244,10 @@ async function proofC() {
   section("Proof C — real interactive PTY (fullscreen + regular, stub provider)");
   const stubPath = writeStubProvider();
   for (const mode of ["fullscreen", "regular"]) {
-    const config = {
-      ...ORCHESTRATOR_CONFIG,
-      planner: { provider: "smoke", model: "planner-smoke", effort: "" },
-      executor: { provider: "smoke", model: "executor-smoke", effort: "" },
-    };
+    const config = makeOrchestratorConfig(
+      { provider: "smoke", id: "planner-smoke" },
+      { provider: "smoke", id: "executor-smoke" },
+    );
     const agentDir = makeAgentDir(`pty-${mode}`, config);
     const result = ptyRun(mode, agentDir, stubPath);
     const rendered = ["Orchestrator", "Config", "Inspector"].filter((token) => result.tokens?.[token] ?? result[`${token.toLowerCase()}Rendered`]);

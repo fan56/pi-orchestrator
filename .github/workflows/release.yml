@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 env:
-  PI_HOST_VERSION: "1.5.2"
+  PI_HOST_VERSION: "1.7.0"
 
 jobs:
   publish:
