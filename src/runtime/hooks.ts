@@ -540,6 +540,10 @@ export function registerOrchestratorHooks(
         classified.delete(key);
       }
     }
+    // A2: a NEW user turn invalidates hints left over from the previous one —
+    // a hint that never met its render condition must not surface a turn later.
+    runtime.decisionClassifyNotice = null;
+    runtime.decisionGoalHint = null;
 
     void caller
       .classify(prompt, messageId)
@@ -570,6 +574,9 @@ export function registerOrchestratorHooks(
   function prefetchReviewHint(report: string, plan: string | null): void {
     const caller = callbacks.decisionCaller?.();
     if (caller === undefined || caller === null) return;
+    // A2: a new review cycle starts — any unconsumed hint from the previous
+    // cycle is dropped so it cannot leak into this one.
+    runtime.decisionReviewHint = null;
     void caller
       .review(capText(report, REVIEW_REPORT_MAX_CHARS), plan)
       .then((result) => {
@@ -789,7 +796,7 @@ export function registerOrchestratorHooks(
     if (state.role !== null && !justActivated && event.messageType === "user") {
       // Decision layer: classify + goal-check the incoming turn. Fire-and-
       // forget — the loop's timing never depends on the decision model.
-      if (event.messageType === "user") classifyUserTurn(event.prompt);
+      classifyUserTurn(event.prompt);
       // An interrupted Executor is encoded through `prev: "executor"` on the
       // new entry; prompts.ts `isInterrupted()` reads exactly that invariant.
       if (state.plan === null && state.activeCard !== null && state.activeCard.kind === "phase" && !state.activeCard.closed) {
@@ -842,14 +849,32 @@ export function registerOrchestratorHooks(
       extensionSourcePath: runtime.extensionSourcePath,
       role: state.role,
     });
-    // Decision-layer hints (fail-open): consumed once, then cleared so a
-    // stale hint can never leak into a later prompt.
-    const reviewHint = runtime.decisionReviewHint;
-    const classifyNotice = runtime.decisionClassifyNotice;
-    const goalHint = runtime.decisionGoalHint;
-    runtime.decisionReviewHint = null;
-    runtime.decisionClassifyNotice = null;
-    runtime.decisionGoalHint = null;
+    // Decision-layer hints (fail-open, A2 oldfox): a slot is consumed ONLY
+    // when its render condition holds in THIS request. A hint that arrives
+    // late (classify slower than the planner's first request) would
+    // otherwise be read and silently dropped by an Executor-phase request.
+    // Un-consumed hints stay parked and expire at the next turn boundary
+    // (classifyUserTurn / prefetchReviewHint null them before re-firing), so
+    // a stale hint can never leak into a later, unrelated prompt.
+    const plannerPlanning = state.role === "planner" && state.plan === null;
+    const plannerReviewing = state.role === "planner" && state.plan !== null;
+    let reviewHint: string | null = null;
+    let classifyNotice: string | null = null;
+    let goalHint: string | null = null;
+    if (plannerReviewing && runtime.decisionReviewHint !== null) {
+      reviewHint = runtime.decisionReviewHint;
+      runtime.decisionReviewHint = null;
+    }
+    if (plannerPlanning) {
+      if (runtime.decisionClassifyNotice !== null) {
+        classifyNotice = runtime.decisionClassifyNotice;
+        runtime.decisionClassifyNotice = null;
+      }
+      if (runtime.decisionGoalHint !== null) {
+        goalHint = runtime.decisionGoalHint;
+        runtime.decisionGoalHint = null;
+      }
+    }
     const rolePrompt = renderRoleSystemSection(
       {
         ...state,

@@ -8,10 +8,23 @@
  * 2. The decision layer defaults to OFF: a full planner→executor→review
  *    round performs ZERO classify calls even when the host registry would
  *    answer.
+ * 3. (B8 regression) With the layer ON, a classify result that resolves
+ *    AFTER the planner's first request must still be delivered on the next
+ *    planner-planning request, and must never leak into the executor phase.
+ *    A review hint that lands late is consumed on the review request and
+ *    expires on the next user turn.
  */
 
 import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// The decision-layer telemetry log resolves its home once per process: pin
+// it to a temp dir BEFORE importing the extension so tests never touch the
+// real `~/.pi/agent/orchestrator/decisions.jsonl`.
+process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-orch-decision-it-"));
 
 import { ENTRY_ROLE } from "../../src/core/types.ts";
 import type { OrchestratorConfigFile } from "../../src/core/types.ts";
@@ -37,7 +50,26 @@ function harnessWithConfig(config: Partial<OrchestratorConfigFile>): MockPiHarne
 after(() => {
   for (const harness of disposables) harness.dispose();
   disposables.length = 0;
+  // Best-effort cleanup of the telemetry temp home.
+  try {
+    rmSync(process.env.PI_CODING_AGENT_DIR ?? "", { recursive: true, force: true });
+  } catch {
+    // Non-fatal.
+  }
 });
+
+/** Observe the live role prompt exactly as a real request would receive it. */
+async function rolePromptOf(harness: MockPiHarness): Promise<string> {
+  const messages = await harness.emitContextWithSystem([
+    { role: "system", content: "base", sections: {}, timestamp: 0 },
+    { role: "user", content: "probe", timestamp: 1 },
+  ]);
+  const sections = (messages[0] as { sections?: Record<string, unknown> } | undefined)?.sections;
+  const value = sections?.orchestrator_role;
+  return typeof value === "string" ? value : "";
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 function roleEntries(harness: MockPiHarness): { role: unknown; reason: unknown; selection: unknown }[] {
   return harness
@@ -185,5 +217,168 @@ describe("decision layer off = zero outbound calls", () => {
       harness.notifications.some((n) => n.message.includes("decision: off")),
       "the status must show `decision: off` when the layer is off",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B8 regression: decision layer ON — hint delivery through the race window
+// ---------------------------------------------------------------------------
+
+/** A classify/goal/review answer set shaped like pi-ai's classify() output. */
+function decisionResult(answers: Record<string, unknown>): unknown {
+  return {
+    api: "typesafe-system-one",
+    provider: "typesafe",
+    model: "jev-latest",
+    answers,
+    stopReason: "stop",
+    timestamp: 0,
+  };
+}
+
+/** Inject a classifier whose classify() resolves after `delayMs`. */
+function injectDelayedClassifier(
+  harness: MockPiHarness,
+  delayMs: number,
+  gate: { resolve: () => void },
+): void {
+  harness.injectClassifierForTest({
+    findOfType: () => ({ id: "jev-latest", provider: "typesafe" }) as never,
+    classify: async () => {
+      await sleep(delayMs);
+      gate.resolve();
+      return decisionResult({ kind: { type: "choice", choice: "request", confidence: 0.9 } });
+    },
+  });
+}
+
+describe("decision layer on = hint delivery (B8)", () => {
+  test("a classify result that lands AFTER the first planner request is delivered on the next planning request and never leaks to the executor", async () => {
+    const harness = harnessWithConfig({
+      decisionEnabled: true,
+      decisionClassify: true,
+      decisionTimeoutMs: 5000,
+    });
+    const gate = { resolve: () => {} };
+    injectDelayedClassifier(harness, 80, gate);
+
+    await harness.dispatchSessionStart();
+    await harness.runCommand("orchestrator", "on");
+
+    // Planner's FIRST request races ahead of the classify result.
+    await harness.dispatchBeforeAgentStart("user", "fix the bug");
+    await harness.dispatchAgentStart();
+    await harness.dispatchTurnStart();
+    const earlyPrompt = await rolePromptOf(harness);
+    assert.equal(earlyPrompt.includes("Decision layer classified this message"), false,
+      "the hint must not appear before the classify result arrives");
+
+    // The result lands 80ms later, while the role is still planner/planning.
+    await sleep(120);
+
+    // The NEXT planner-planning request consumes the parked hint.
+    const latePrompt = await rolePromptOf(harness);
+    assert.ok(
+      latePrompt.includes("Decision layer classified this message"),
+      "a late classify hint must still be delivered to the planner (A2 fix)",
+    );
+    // Consumed exactly once: a further planning request must not repeat it.
+    const againPrompt = await rolePromptOf(harness);
+    assert.equal(againPrompt.includes("Decision layer classified this message"), false,
+      "the hint is consumed once and must not repeat");
+
+    // Executor phase must never see the classify hint.
+    const tool = harness.getRegisteredTool("orchestrator_handoff");
+    assert.ok(tool, "the handoff tool must be registered");
+    const execute = tool.definition.execute as (
+      toolCallId: string,
+      params: unknown,
+      signal: unknown,
+      onUpdate: unknown,
+      ctx: unknown,
+    ) => Promise<unknown>;
+    await execute(
+      "handoff-1",
+      { plan: "# Plan\n## Goal\nx\n## Steps\n1. do\n## Acceptance criteria\n- ok\n## Proof\nrequired" },
+      undefined,
+      undefined,
+      harness.getToolContext(),
+    );
+    const executorPrompt = await rolePromptOf(harness);
+    assert.match(executorPrompt, /## Your role: EXECUTOR/);
+    assert.equal(executorPrompt.includes("Decision layer classified this message"), false,
+      "the classify hint must never leak into the executor phase");
+  });
+
+  test("a review hint that lands after the review request starts is consumed in review and expires on the next user turn", async () => {
+    const harness = harnessWithConfig({
+      decisionEnabled: true,
+      decisionReview: true,
+      decisionTimeoutMs: 5000,
+    });
+    harness.injectClassifierForTest({
+      findOfType: () => ({ id: "jev-latest", provider: "typesafe" }) as never,
+      classify: async () =>
+        decisionResult({ verdict: { type: "choice", choice: "send_back", confidence: 0.8 } }),
+    });
+
+    await harness.dispatchSessionStart();
+    await harness.runCommand("orchestrator", "on");
+
+    // Planner plans, hands off.
+    await harness.dispatchBeforeAgentStart("user", "build it");
+    await harness.dispatchAgentStart();
+    await harness.dispatchTurnStart();
+    const tool = harness.getRegisteredTool("orchestrator_handoff");
+    assert.ok(tool);
+    const execute = tool.definition.execute as (
+      toolCallId: string,
+      params: unknown,
+      signal: unknown,
+      onUpdate: unknown,
+      ctx: unknown,
+    ) => Promise<unknown>;
+    await execute(
+      "handoff-1",
+      { plan: "# Plan\n## Goal\ny\n## Steps\n1. do\n## Acceptance criteria\n- ok\n## Proof\nrequired" },
+      undefined,
+      undefined,
+      harness.getToolContext(),
+    );
+
+    // Executor report + review boundary fires the fire-and-forget review call.
+    await harness.dispatchTurnEnd({ outcome: "completed", turnIndex: 0 });
+    await harness.dispatchAgentStart();
+    await harness.dispatchTurnStart();
+    await harness.dispatchMessageEnd({
+      role: "assistant",
+      stopReason: "stop",
+      timestamp: new Date().toISOString(),
+      content: [{ type: "text", text: "Done: built and verified." }],
+    });
+    await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
+
+    // The review call resolves asynchronously; the FIRST review request may
+    // legitimately miss it, but the hint must then PARK (not be dropped by a
+    // non-review reader) and be consumed on the next review request.
+    await sleep(120);
+    const reviewPrompt = await rolePromptOf(harness);
+    assert.match(reviewPrompt, /## Your role: PLANNER/);
+    assert.ok(
+      reviewPrompt.includes("Decision layer reviewed the executor's report"),
+      "a late review hint must be consumed during the review phase (A2 fix)",
+    );
+    assert.equal(reviewPrompt.includes("Decision layer classified this message"), false);
+
+    // Consumed once; a third review request must not repeat it.
+    const repeatPrompt = await rolePromptOf(harness);
+    assert.equal(repeatPrompt.includes("Decision layer reviewed the executor's report"), false,
+      "the review hint must not repeat after consumption");
+
+    // A NEW user turn expires any unconsumed decision slots.
+    await harness.dispatchBeforeAgentStart("user", "next request entirely unrelated");
+    const newTurnPrompt = await rolePromptOf(harness);
+    assert.equal(newTurnPrompt.includes("Decision layer reviewed the executor's report"), false,
+      "an old review hint must never leak into a later user turn");
   });
 });

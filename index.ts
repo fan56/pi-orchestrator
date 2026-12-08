@@ -141,34 +141,39 @@ export function createOrchestratorExtension(
     // registry. Off = the service answers empty with zero I/O.
     const quotaService = new QuotaService({
       enabled: () => runtime.getEffectiveConfig(lastCwd).quotaEnabled,
-      route: () => {
+      // A3 (oldfox): the route is resolved FROM the routeKey so a cached
+      // bucket always queries its own provider/model — never the live
+      // call-time selection of whichever role happens to be active.
+      route: (routeKey: string) => {
         const registry = lastQuotaRegistry as import("./src/runtime/quota-service.ts").QuotaRegistryLike | null;
         if (registry === null) return null;
-        const cfg = runtime.getEffectiveConfig(lastCwd);
-        const role = runtime.getState().role === "executor" ? "executor" : "planner";
-        const selection = runtime.getState().selection;
-        const provider = selection?.provider ?? cfg[role].provider;
-        const modelId = selection?.model ?? cfg[role].model;
-        if (provider === "" || modelId === "") return null;
-        return { registry, provider, modelId };
+        const separator = routeKey.indexOf("/");
+        if (separator <= 0 || separator === routeKey.length - 1) return null;
+        return { registry, provider: routeKey.slice(0, separator), modelId: routeKey.slice(separator + 1) };
       },
     });
     // A bounded per-frame snapshot for the dock chip: refreshed at most once
-    // per 30s window, otherwise the last windows are reused.
-    let quotaCache: { readonly at: number; readonly windows: readonly QuotaWindow[] } | undefined;
+    // per 30s window, otherwise the last windows are reused. B4: the cache
+    // is keyed by routeKey — a provider/model switch invalidates it instead
+    // of showing the previous route's numbers.
+    let quotaCache:
+      | { readonly at: number; readonly routeKey: string; readonly windows: readonly QuotaWindow[] }
+      | undefined;
     const quotaWindowsForDock = (): readonly QuotaWindow[] | undefined => {
       if (runtime.getEffectiveConfig(lastCwd).quotaEnabled !== true) return undefined;
+      const provider = runtime.getState().selection?.provider ?? "";
+      const modelId = runtime.getState().selection?.model ?? "";
+      if (provider === "" || modelId === "") return undefined;
+      const routeKey = quotaRouteKey(provider, modelId);
       const now = Date.now();
-      if (quotaCache === undefined || now - quotaCache.at > 30_000) {
-        const provider = runtime.getState().selection?.provider ?? "";
-        const modelId = runtime.getState().selection?.model ?? "";
+      if (quotaCache === undefined || quotaCache.routeKey !== routeKey || now - quotaCache.at > 30_000) {
         void quotaService
-          .quotaFor(quotaRouteKey(provider, modelId))
+          .quotaFor(routeKey)
           .then((reply) => {
-            quotaCache = { at: Date.now(), windows: reply.windows };
+            quotaCache = { at: Date.now(), routeKey, windows: reply.windows };
           })
           .catch(() => {});
-        if (quotaCache === undefined) return undefined;
+        if (quotaCache === undefined || quotaCache.routeKey !== routeKey) return undefined;
       }
       return quotaCache.windows;
     };

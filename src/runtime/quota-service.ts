@@ -56,8 +56,13 @@ export interface QuotaRegistryLike {
 export interface QuotaServiceDeps {
   /** Master switch read per call (`quotaEnabled`); off = zero I/O. */
   readonly enabled: () => boolean;
-  /** The route the current role points at: provider/model id + host registry. */
-  readonly route: () => {
+  /**
+   * The route ONE route key points at (A3 oldfox): the service hands the
+   * cached key back so the resolved route ALWAYS matches the cache bucket —
+   * resolving the call-time live route here would let one role's quota land
+   * under another role's key.
+   */
+  readonly route: (routeKey: string) => {
     readonly registry: QuotaRegistryLike | null;
     readonly provider: string;
     readonly modelId: string;
@@ -76,7 +81,8 @@ export class QuotaService {
   private readonly deps: QuotaServiceDeps;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, Promise<QuotaReply>>();
-  private lastFailureAt = 0;
+  /** Per-routeKey failure buckets (A3): one route's failure must not silence another's chip. */
+  private readonly lastFailureAt = new Map<string, number>();
 
   constructor(deps: QuotaServiceDeps) {
     this.deps = deps;
@@ -86,7 +92,7 @@ export class QuotaService {
   clearForTest(): void {
     this.cache.clear();
     this.inFlight.clear();
-    this.lastFailureAt = 0;
+    this.lastFailureAt.clear();
   }
 
   /**
@@ -96,8 +102,9 @@ export class QuotaService {
   async quotaFor(routeKey: string, options: { readonly force?: boolean } = {}): Promise<QuotaReply> {
     if (this.deps.enabled() !== true) return { windows: [] };
     const now = this.deps.now ?? Date.now;
-    // A recent failure silences further attempts for the failure window.
-    if (this.lastFailureAt !== 0 && now() - this.lastFailureAt < FAILURE_WINDOW_MS) {
+    // A recent failure OF THIS ROUTE silences further attempts for the window.
+    const failedAt = this.lastFailureAt.get(routeKey);
+    if (failedAt !== undefined && now() - failedAt < FAILURE_WINDOW_MS) {
       return { windows: [] };
     }
     const cached = this.cache.get(routeKey);
@@ -119,10 +126,14 @@ export class QuotaService {
     const now = this.deps.now ?? Date.now;
     const fetchImpl = this.deps.fetchImpl ?? fetch;
     try {
-      const route = this.deps.route();
+      // A3: resolve the route FROM the cache key, never from the live
+      // call-time selection, so cache buckets cannot cross roles.
+      const route = this.deps.route(routeKey);
       const registry = route?.registry ?? null;
       if (route === null || registry === null) return { windows: [] };
-      const { provider: routeProvider, modelId } = route;
+      const separator = routeKey.indexOf("/");
+      const routeProvider = separator < 0 ? "" : routeKey.slice(0, separator);
+      const modelId = separator < 0 ? "" : routeKey.slice(separator + 1);
       if (routeProvider === "" || modelId === "") return { windows: [] };
 
       const model = registry.find(routeProvider, modelId);
@@ -135,24 +146,27 @@ export class QuotaService {
 
       // baseURL-first identification: a declared custom endpoint that is not
       // an official host makes the route unsupported (its key must never be
-      // sent to a provider's usage endpoint).
-      const provider = identifyProvider(routeKey, declaredBaseUrl);
+      // sent to a provider's usage endpoint). Identification reads the
+      // routeKey's PROVIDER segment (before the `/`), matching dsh's
+      // route-id semantics — the full key's `/modelId` suffix would break
+      // the dash/underscore-boundary prefix match.
+      const provider = identifyProvider(routeProvider, declaredBaseUrl);
       if (provider === undefined) return { windows: [] };
-      const china = isChinaRoute(routeKey, declaredBaseUrl);
+      const china = isChinaRoute(routeProvider, declaredBaseUrl);
 
       const response = await fetchImpl(endpointOf(provider, china), {
         method: "GET",
         headers: { authorization: `Bearer ${apiKey}` },
       });
       if (!response.ok) {
-        this.lastFailureAt = now();
+        this.lastFailureAt.set(routeKey, now());
         return { windows: [] };
       }
       let body: unknown;
       try {
         body = await response.json();
       } catch {
-        this.lastFailureAt = now();
+        this.lastFailureAt.set(routeKey, now());
         return { windows: [] };
       }
       const parsed = parseQuotaBody(provider, body);
@@ -161,11 +175,11 @@ export class QuotaService {
         this.cache.set(routeKey, { reply, at: now() });
       } else {
         // A structurally unusable body is also a soft failure: back off.
-        this.lastFailureAt = now();
+        this.lastFailureAt.set(routeKey, now());
       }
       return reply;
     } catch {
-      this.lastFailureAt = now();
+      this.lastFailureAt.set(routeKey, now());
       return { windows: [] };
     }
   }

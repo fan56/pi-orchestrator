@@ -233,22 +233,47 @@ export function syncVirtualModelCapacity(
   if (stale.length === 0 && fresh.length === 0 && !capacityChanged) return false;
 
   runtime.lastVirtualCapacity = next;
-  if (capacityChanged || fresh.length > 0) {
+  // B5 (oldfox): a fresh combo alone must not re-register the DEFAULT virtual
+  // model — each registration triggers a full host `refresh()`, so N new
+  // combos would otherwise cost N+1 refreshes. Only a real capacity change
+  // re-registers the default model.
+  if (capacityChanged) {
     pi.registerVirtualModel<unknown>(virtualDefinition(runtime, next));
   }
+  // A1 (oldfox): a stale combo that is CURRENTLY routed (`ctx.model`) must
+  // stay registered — unregistering it would make the very next host request
+  // throw ("Unknown model"), ending the whole run with an error. Keep such
+  // ids in `registeredComboIds` (via `retained`) so the next sync retries.
+  // B6: the same retention applies when the host lacks
+  // `unregisterVirtualModel` (pi < 1.8.0) or the call throws — a removed id
+  // must never leave `registeredComboIds` while its model is still live.
+  const activeId =
+    isVirtualModel(ctx.model) && typeof (ctx.model as { id?: unknown }).id === "string"
+      ? ((ctx.model as { id: string }).id as string)
+      : null;
+  const retained = new Set<string>();
   for (const id of stale) {
+    if (id === activeId) {
+      retained.add(id);
+      continue;
+    }
     try {
-      registrar.unregisterVirtualModel?.(VIRTUAL_PROVIDER, id);
+      if (registrar.unregisterVirtualModel === undefined) {
+        retained.add(id);
+        continue;
+      }
+      registrar.unregisterVirtualModel(VIRTUAL_PROVIDER, id);
     } catch {
-      // A missing unregister API or unknown id is harmless: the id cannot be
-      // routed anymore because `comboValuesOf` no longer resolves it.
+      // Unknown id is harmless (the route can no longer resolve it), but the
+      // id must stay registered for the host: keep it for the next sync.
+      retained.add(id);
     }
   }
   for (const id of fresh) {
     // `fresh` already carries full ids (`orchestrator-<name>`).
     pi.registerVirtualModel<unknown>(virtualDefinition(runtime, next, id));
   }
-  runtime.registeredComboIds = wanted;
+  runtime.registeredComboIds = new Set([...wanted, ...retained]);
   return true;
 }
 

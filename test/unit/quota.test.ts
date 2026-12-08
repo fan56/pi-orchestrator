@@ -19,6 +19,7 @@ import {
   quotaLevel,
   quotaResetIn,
 } from "../../src/core/quota.ts";
+import { QuotaService } from "../../src/runtime/quota-service.ts";
 
 describe("identifyProvider", () => {
   test("built-in catalog ids match on separator boundaries", () => {
@@ -190,5 +191,110 @@ describe("parseQuotaBody dispatch", () => {
       parseQuotaBody("minimax", { detail: [{ model_name: "general", five_hour_remains_percent: 10 }] }).windows.length,
       1,
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// QuotaService (A3/B4 oldfox regression): cache keys, per-route failures
+// ---------------------------------------------------------------------------
+
+describe("QuotaService route consistency", () => {
+  // opencode-shaped body (rolling/weekly/monthly); routeKeys use the
+  // `opencode-go` provider id so `identifyProvider` + `parseQuotaBody`
+  // agree on the opencode parser.
+  const USAGE_BODY = { rolling: { status: "ok", percent: 30, resetsAt: 1_700_000_000 } };
+  const WINDOWS = 1;
+  const FAILURE_WINDOW_MS = 5 * 60_000;
+
+  function serviceWith(
+    options: {
+      requestedKeys?: string[];
+      now?: () => number;
+      fetchImpl?: typeof fetch;
+    } = {},
+  ): QuotaService {
+    const registry = {
+      find: (_provider: string, modelId: string) => ({ provider: _provider, id: modelId }),
+      getApiKeyForProvider: async () => "key",
+      getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "key", baseUrl: undefined }),
+    };
+    const fetchImpl: typeof fetch =
+      options.fetchImpl ??
+      (async () => new Response(JSON.stringify(USAGE_BODY), { headers: { "content-type": "application/json" } }));
+    return new QuotaService({
+      enabled: () => true,
+      // A3: the route is resolved FROM the routeKey; the spy records keys.
+      route: (routeKey: string) => {
+        (options.requestedKeys ??= []).push(routeKey);
+        const separator = routeKey.indexOf("/");
+        if (separator <= 0) return null;
+        return {
+          registry: registry as never,
+          provider: routeKey.slice(0, separator),
+          modelId: routeKey.slice(separator + 1),
+        };
+      },
+      fetchImpl,
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+  }
+
+  test("route is resolved from the routeKey, not the call-time live route", async () => {
+    const requestedKeys: string[] = [];
+    const service = serviceWith({ requestedKeys });
+    const reply = await service.quotaFor("opencode-go/usage-model");
+    assert.equal(reply.windows.length, WINDOWS);
+    assert.deepEqual(requestedKeys, ["opencode-go/usage-model"], "deps.route must receive the cached key verbatim");
+  });
+
+  test("different routeKeys cache independently (no cross-role pollution)", async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      return new Response(JSON.stringify(USAGE_BODY), { headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const service = serviceWith({ fetchImpl });
+    const plannerReply = await service.quotaFor("opencode-go/planner-model");
+    const executorReply = await service.quotaFor("opencode-go/executor-model");
+    assert.equal(plannerReply.windows.length, WINDOWS);
+    assert.equal(executorReply.windows.length, WINDOWS);
+    assert.equal(calls, 2, "each route key fetches its own endpoint");
+    // Both keys are now cached: repeat reads perform zero fetches.
+    await service.quotaFor("opencode-go/planner-model");
+    await service.quotaFor("opencode-go/executor-model");
+    assert.equal(calls, 2);
+  });
+
+  test("a failed fetch silences only its own routeKey bucket", async () => {
+    let clock = 1_000_000;
+    let fail = true;
+    const fetchImpl = (async () =>
+      new Response(fail ? "{}" : JSON.stringify(USAGE_BODY), {
+        status: fail ? 500 : 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    const service = serviceWith({ fetchImpl, now: () => clock });
+    await service.quotaFor("opencode-go/broken");
+    assert.deepEqual(
+      (await service.quotaFor("opencode-go/broken")).windows,
+      [],
+      "the failed route is silenced within its failure window",
+    );
+    // The OTHER route is not silenced by that bucket: it still attempts (and
+    // currently fails, since the endpoint is down) on its own.
+    assert.deepEqual(
+      (await service.quotaFor("opencode-go/healthy")).windows,
+      [],
+      "the healthy route's first attempt goes out even while the broken route backs off",
+    );
+    // The endpoint recovers: the healthy route succeeds, the broken route
+    // stays silenced until ITS OWN failure window expires.
+    fail = false;
+    clock += FAILURE_WINDOW_MS + 1;
+    const healthy = await service.quotaFor("opencode-go/healthy");
+    assert.equal(healthy.windows.length, WINDOWS, "the healthy route must not inherit the broken route's backoff");
+    // Advancing past the broken route's own window lets it recover too.
+    const broken = await service.quotaFor("opencode-go/broken");
+    assert.equal(broken.windows.length, WINDOWS, "the broken route recovers after its own window expires");
   });
 });
