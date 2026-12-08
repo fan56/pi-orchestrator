@@ -45,6 +45,7 @@ import { openConfigOverlay } from "./src/tui/config-overlay.ts";
 import { ensureDockMounted, syncDockSpinner } from "./src/tui/dock.ts";
 import { openInspector } from "./src/tui/inspector.ts";
 import { createToolRendererResolver } from "./src/tui/tool-folding.ts";
+import { createAssistantBodyMuter } from "./src/tui/text-mute-transformer.ts";
 
 /** Injection point used by `MockPiHarness` to isolate config in a temp dir. */
 export interface OrchestratorExtensionOptions {
@@ -80,6 +81,13 @@ export function createOrchestratorExtension(
     pi.registerEntryRenderer(ENTRY_PHASE_SEAL, createPhaseSealEntryRenderer(runtime));
     pi.registerMessageRenderer(MSG_NOTICE, createNoticeMessageRenderer());
     pi.registerToolRenderer(createToolRendererResolver(runtime));
+    // ADR-0005: native assistant-body muting while orchestration is active.
+    // Registered at load because the host snapshots the transformer registry
+    // per component; the mute verdict reads live runtime state per call.
+    // Config is a global-only leaf, so `getEffectiveConfig("")` is exact.
+    pi.registerMarkdownTransformer(createAssistantBodyMuter(runtime), {
+      messageTypes: ["assistant"],
+    });
 
     // 5. Shortcut. Pi 1.5.2 signature:
     //    registerShortcut(shortcut: KeyId, options: {

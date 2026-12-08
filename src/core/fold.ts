@@ -25,6 +25,7 @@ import {
   parsePhaseSealEntryData,
   parseRoleEntryData,
 } from "./schema.ts";
+import { assistantBodyText, decideBodyExempt, MuteExemptStore } from "./text-muting.ts";
 import type {
   CustomEntryLike,
   OrchestratorBannerEntry,
@@ -53,6 +54,8 @@ import type {
 /** Fold output. `mutedToolNames` complements the base output for ToolRenderer gating. */
 export interface OrchestratorFoldOutput extends OrchestratorFoldOutputBase {
   readonly mutedToolNames: Set<string>;
+  /** Exact assistant bodies exempt from native-body muting (ADR-0005). */
+  readonly muteExemptTexts: MuteExemptStore;
 }
 
 /** Structural shape of a `toolResult` message (Pi compatible, no runtime import). */
@@ -77,6 +80,8 @@ export interface FoldWorkspace {
   readonly mutedToolNames: Set<string>;
   /** Call ids of `bash` / `powershell` calls in the current executor step. */
   readonly shellCallIds: Set<string>;
+  /** Exact assistant bodies exempt from native-body muting (ADR-0005). */
+  readonly muteExemptTexts: MuteExemptStore;
   openPhase: OrchestratorPhaseCardEntry | null;
   /** Timestamp of the entry currently being folded. */
   time: number;
@@ -568,6 +573,7 @@ export function createFoldWorkspace(): FoldWorkspace {
     mutedToolCallIds: new Set<string>(),
     mutedToolNames: new Set<string>(),
     shellCallIds: new Set<string>(),
+    muteExemptTexts: new MuteExemptStore(),
     openPhase: null,
     time: 0,
   };
@@ -763,6 +769,21 @@ export function applyAssistantMessageToFold(
   let cardChanged = false;
   const original = ws.openPhase?.card;
   const card: MutablePhaseCard | null = original === undefined ? null : { ...original };
+
+  // ADR-0005: dispatch the native-body mute verdict for this finalized
+  // assistant message and keep the exact-text exemption store authoritative.
+  // Runs on BOTH paths that fold an assistant message — the live
+  // `applyCommittedEntry` (message_end, before the host re-renders the final
+  // component) and the full `foldOrchestratorBranch` rebuild (session_start /
+  // resume / compact / tree) — so the store is identical everywhere.
+  const body = assistantBodyText(message);
+  if (body !== "") {
+    if (decideBodyExempt(stopReason, ws.state.role, ws.state.plan)) {
+      ws.muteExemptTexts.exempt(body);
+    } else {
+      ws.muteExemptTexts.mute(body);
+    }
+  }
 
   for (const block of blocks) {
     if (!isRecord(block)) continue;
@@ -1014,6 +1035,7 @@ export function foldOrchestratorBranch(entries: readonly unknown[]): Orchestrato
     cardsByEntryId: ws.cardsByEntryId,
     mutedToolCallIds: ws.mutedToolCallIds,
     mutedToolNames: ws.mutedToolNames,
+    muteExemptTexts: ws.muteExemptTexts,
   };
 }
 

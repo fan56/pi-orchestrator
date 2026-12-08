@@ -24,6 +24,7 @@ import {
   summarizeToolCall,
 } from "../core/fold.ts";
 import type { FoldWorkspace, MutableOrchestratorState, ToolResultLike } from "../core/fold.ts";
+import type { MuteExemptStore } from "../core/text-muting.ts";
 import type { DecisionSite } from "../core/decision/caller.ts";
 import { isPhaseSealEntry, isRoleEntry, parsePhaseSealEntryData, parseRoleEntryData } from "../core/schema.ts";
 import { resolveEffectiveConfig } from "../core/config-model.ts";
@@ -319,6 +320,11 @@ export class SessionRuntime {
     return this.ws.mutedToolNames;
   }
 
+  /** ADR-0005: exact assistant bodies exempt from native-body muting. */
+  get muteExemptTexts(): MuteExemptStore {
+    return this.ws.muteExemptTexts;
+  }
+
   isToolCallMuted(toolCallId: string): boolean {
     return this.ws.mutedToolCallIds.has(toolCallId);
   }
@@ -386,6 +392,11 @@ export class SessionRuntime {
     const mutedNames = this.ws.mutedToolNames;
     mutedNames.clear();
     for (const name of folded.mutedToolNames) mutedNames.add(name);
+
+    // ADR-0005: the exact-text mute exemption store is rebuilt from the same
+    // full-branch fold, so the rendering transformer sees it BEFORE the first
+    // replay frame (session_start is awaited before the host renders).
+    this.ws.muteExemptTexts.resetFrom(folded.muteExemptTexts);
 
     this.ws.shellCallIds.clear();
     this.ws.state = folded.state as MutableOrchestratorState;

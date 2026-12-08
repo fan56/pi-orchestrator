@@ -582,6 +582,7 @@ export const DEFAULT_ORCHESTRATOR_CONFIG: OrchestratorConfigFile = {
   workspaces: {},
   combos: {},
   quotaEnabled: false,
+  muteIntermediateText: true,
   decisionEnabled: false,
   decisionClassify: false,
   decisionReview: false,
@@ -714,6 +715,12 @@ export function parseOrchestratorConfigFile(value: unknown): OrchestratorConfigF
       if (typeof quotaRaw !== "boolean") return null;
       quotaEnabled = quotaRaw;
     }
+    let muteIntermediateText = true;
+    const muteRaw = read(value, "muteIntermediateText");
+    if (muteRaw !== undefined) {
+      if (typeof muteRaw !== "boolean") return null;
+      muteIntermediateText = muteRaw;
+    }
     for (const key of DECISION_SWITCH_KEYS) {
       const raw = read(value, key);
       if (raw !== undefined && typeof raw !== "boolean") return null;
@@ -768,6 +775,7 @@ export function parseOrchestratorConfigFile(value: unknown): OrchestratorConfigF
       workspaces,
       combos,
       quotaEnabled,
+      muteIntermediateText,
       ...switches,
       decisionBackend: decisionBackendRaw === undefined ? "" : (decisionBackendRaw as OrchestratorConfigFile["decisionBackend"]),
       decisionModel: decisionModelOf(value),
@@ -813,6 +821,7 @@ export function normalizeOrchestratorConfigFile(value: unknown): OrchestratorCon
   }
   const combos = asCombosDict(read(value, "combos"));
   const quotaRaw = read(value, "quotaEnabled");
+  const muteRaw = read(value, "muteIntermediateText");
   const decisionTimeoutMsRaw = read(value, "decisionTimeoutMs");
   const decisionReviewThresholdRaw = read(value, "decisionReviewThreshold");
   const retentionRaw = read(value, "decisionLogRetentionDays");
@@ -849,6 +858,7 @@ export function normalizeOrchestratorConfigFile(value: unknown): OrchestratorCon
     workspaces,
     combos: combos ?? {},
     quotaEnabled: quotaRaw === true,
+    muteIntermediateText: muteRaw !== false,
     ...switches,
     decisionBackend: isDecisionBackendId(decisionBackendRaw)
       ? (decisionBackendRaw as OrchestratorConfigFile["decisionBackend"])

@@ -396,6 +396,12 @@ export interface OrchestratorConfigFile {
   readonly combos?: Readonly<Record<string, ComboConfig>>;
   /** Dock quota chip master switch; off = the chip never renders or queries. */
   readonly quotaEnabled?: boolean;
+  /**
+   * Mute the native assistant body while orchestration is active so the
+   * Phase Card stays the single text surface (ADR-0005). Default true;
+   * error / aborted half texts and the done-path final reply stay visible.
+   */
+  readonly muteIntermediateText?: boolean;
   /** Decision layer master switch; off = ZERO outbound classify calls. */
   readonly decisionEnabled?: boolean;
   /** Call site: classify the incoming user message. */

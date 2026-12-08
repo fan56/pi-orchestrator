@@ -52,7 +52,7 @@
 |---|---|---|
 | 语言与文案 | 全英文 TUI 文案、命令提示与内置系统提示词 | 多语言 / i18n 中英文切换 |
 | 编排核心 | 单会话 Virtual Model（`orchestrator/orchestrator`）、Planner/Executor 状态机、严格 Guardrail、Review Round 流转、全分支折叠 | 无变更（Batch 1 完整交付） |
-| 中间输出控制 | 按 `toolCallId` 严格 0 行折叠全部工具调用 + 激活期 `setHiddenThinkingLabel("")` + Executor 静默提示词（ADR-0002） | 可选实验项 `muteIntermediateText`（`registerMarkdownTransformer`） |
+| 中间输出控制 | 按 `toolCallId` 严格 0 行折叠全部工具调用 + 激活期 `setHiddenThinkingLabel("")` + Executor 静默提示词（ADR-0002） | 已落地默认开 `muteIntermediateText`（`registerMarkdownTransformer`，ADR-0005，`false` 可关闭） |
 | 最终答复展示 | 保留 Pi 原生最终回复 + 紧凑 Completion Banner（ADR-0003） | 无变更（遵循 ADR-0003） |
 | 配置文件 | 集中存储 `~/.pi/agent/pi-orchestrator.json`（含 `workspaces[normalizedCwd]` Workspace Override） | 仓库内 `<cwd>/.pi/orchestrator.json` 发现（需 `ctx.isProjectTrusted()` 门禁） |
 | 内置工具 | `orchestrator_handoff`、`git_inspect`、`todo_write`、`ask_user_question`（后二者冲突探测退让；四者仅编排激活期暴露给模型） | 可选与 `pi-sidebar-panel` 联动（`todo` 工具事件适配） |

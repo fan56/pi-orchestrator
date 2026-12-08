@@ -72,6 +72,8 @@ export interface EffectiveConfig {
   /** Named combos from the global layer (never workspace-overridden). */
   readonly combos: Readonly<Record<string, ComboConfig>>;
   readonly quotaEnabled: boolean;
+  /** ADR-0005: mute the native assistant body during orchestration (default true). */
+  readonly muteIntermediateText: boolean;
   readonly decisionEnabled: boolean;
   readonly decisionClassify: boolean;
   readonly decisionReview: boolean;
@@ -176,6 +178,7 @@ export function resolveEffectiveConfig(
     maxReviewRounds: override?.maxReviewRounds ?? file.maxReviewRounds,
     combos,
     quotaEnabled: file.quotaEnabled === true,
+    muteIntermediateText: file.muteIntermediateText !== false,
     decisionEnabled: file.decisionEnabled === true,
     decisionClassify: file.decisionClassify === true,
     decisionReview: file.decisionReview === true,
@@ -384,6 +387,8 @@ export interface ConfigPatch {
   readonly maxReviewRounds?: number | null;
   /** Global-only 0.2.0 leaves; workspace patches ignore them. */
   readonly quotaEnabled?: boolean | null;
+  /** Global-only 0.2.1 leaf: mute native assistant bodies while active. */
+  readonly muteIntermediateText?: boolean | null;
   readonly decisionEnabled?: boolean | null;
   readonly decisionClassify?: boolean | null;
   readonly decisionReview?: boolean | null;
@@ -416,6 +421,7 @@ const NUMBER_PATCH_KEYS = ["executorStepCap", "toolFailThreshold", "maxReviewRou
 /** Global-only 0.2.0 leaves carried by a global scope patch. */
 const DECISION_BOOL_PATCH_KEYS = [
   "quotaEnabled",
+  "muteIntermediateText",
   "decisionEnabled",
   "decisionClassify",
   "decisionReview",
@@ -427,6 +433,7 @@ const DECISION_NUMBER_PATCH_KEYS = ["decisionTimeoutMs", "decisionReviewThreshol
 /** Global-layer defaults for the 0.2.0 leaves (null-patch revert targets). */
 const DECISION_GLOBAL_DEFAULTS = {
   quotaEnabled: false,
+  muteIntermediateText: true,
   decisionEnabled: false,
   decisionClassify: false,
   decisionReview: false,
@@ -525,6 +532,7 @@ function globalDecisionLeavesWithPatch(
 ): Pick<
   OrchestratorConfigFile,
   | "quotaEnabled"
+  | "muteIntermediateText"
   | "decisionEnabled"
   | "decisionClassify"
   | "decisionReview"
@@ -538,6 +546,7 @@ function globalDecisionLeavesWithPatch(
 > {
   const out = {
     quotaEnabled: file.quotaEnabled ?? DECISION_GLOBAL_DEFAULTS.quotaEnabled,
+    muteIntermediateText: file.muteIntermediateText ?? DECISION_GLOBAL_DEFAULTS.muteIntermediateText,
     decisionEnabled: file.decisionEnabled ?? DECISION_GLOBAL_DEFAULTS.decisionEnabled,
     decisionClassify: file.decisionClassify ?? DECISION_GLOBAL_DEFAULTS.decisionClassify,
     decisionReview: file.decisionReview ?? DECISION_GLOBAL_DEFAULTS.decisionReview,
