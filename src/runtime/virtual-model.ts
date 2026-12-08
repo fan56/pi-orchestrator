@@ -29,7 +29,9 @@ import type {
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { EffectiveConfig } from "../core/config-model.ts";
 import {
+  comboValuesOf,
   sameRouteConfig,
+  usableComboNames,
   validateEffectiveConfig,
   VIRTUAL_MODEL_ID,
   VIRTUAL_PROVIDER,
@@ -109,15 +111,15 @@ function readActiveTools(pi: ExtensionAPI): readonly string[] {
 // Model identity / resolution
 // ---------------------------------------------------------------------------
 
-/** True for any virtual catalog entry, including this extension's own model. */
+/** True for any virtual catalog entry of this provider (default or named combo). */
 export function isVirtualModel(model: unknown): boolean {
   const record = asRecord(model);
   if (record === null) return false;
-  if (read(record, "api") === VIRTUAL_MODEL_API) return true;
-  return (
-    read(record, "provider") === VIRTUAL_PROVIDER &&
-    read(record, "id") === VIRTUAL_MODEL_ID
-  );
+  if (read(record, "api") === VIRTUAL_MODEL_API && read(record, "provider") === VIRTUAL_PROVIDER) return true;
+  if (read(record, "provider") !== VIRTUAL_PROVIDER) return false;
+  const id = read(record, "id");
+  if (id === VIRTUAL_MODEL_ID) return true;
+  return typeof id === "string" && id.startsWith(`${VIRTUAL_MODEL_ID}-`) && id.length > VIRTUAL_MODEL_ID.length + 1;
 }
 
 function resolvePhysical(
@@ -169,11 +171,15 @@ function sameCapacity(a: SessionCapacity | null, b: SessionCapacity): boolean {
 // Registration / capacity sync (P1-5: change-gated re-registration)
 // ---------------------------------------------------------------------------
 
-function virtualDefinition(runtime: SessionRuntime, capacity: SessionCapacity) {
+function virtualDefinition(
+  runtime: SessionRuntime,
+  capacity: SessionCapacity,
+  modelId: string = VIRTUAL_MODEL_ID,
+) {
   return {
     provider: VIRTUAL_PROVIDER,
-    id: VIRTUAL_MODEL_ID,
-    name: "Orchestrator",
+    id: modelId,
+    name: modelId === VIRTUAL_MODEL_ID ? "Orchestrator" : `Orchestrator · ${modelId.slice(VIRTUAL_MODEL_ID.length + 1)}`,
     thinkingLevels: [...ALL_THINKING_LEVELS],
     input: ["text", "image"] as ("text" | "image")[],
     contextWindow: capacity.contextWindow,
@@ -181,6 +187,12 @@ function virtualDefinition(runtime: SessionRuntime, capacity: SessionCapacity) {
     route: (request: ModelRouteRequest, ctx: ExtensionContext): ModelRoute =>
       route(request, ctx, runtime),
   };
+}
+
+/** Structural slice of the host API this module registers against. */
+export interface VirtualModelRegistrar {
+  registerVirtualModel<TState = unknown>(model: unknown): void;
+  unregisterVirtualModel?(provider: string, id: string): void;
 }
 
 /** Load-time synchronous registration so `/resume` restores the selection. */
@@ -197,6 +209,11 @@ export function registerInitialVirtualModel(pi: ExtensionAPI, runtime: SessionRu
  * Recompute from the effective config and re-register only when the metadata
  * really changed. Never call this inside `route()` — every call triggers a
  * full host `refresh()`.
+ *
+ * Named combos are diff-registered: each usable `combos[name]` gains an
+ * `orchestrator-<name>` virtual model (pi 1.8.0 keeps virtual models in a
+ * per-provider Map keyed by id), and a combo removed from the config is
+ * unregistered through the 1.8.0 `unregisterVirtualModel` API.
  */
 export function syncVirtualModelCapacity(
   pi: ExtensionAPI,
@@ -205,9 +222,33 @@ export function syncVirtualModelCapacity(
 ): boolean {
   const cfg = runtime.getEffectiveConfig(ctx.cwd);
   const next = computeCapacity(ctx.modelRegistry as VirtualModelRegistryLike, cfg);
-  if (sameCapacity(runtime.lastVirtualCapacity, next)) return false;
+
+  const registrar = pi as unknown as VirtualModelRegistrar;
+  const wanted = new Set(usableComboNames(cfg).map((name) => `${VIRTUAL_MODEL_ID}-${name}`));
+  const previous = runtime.registeredComboIds;
+  const stale = [...previous].filter((id) => !wanted.has(id));
+  const fresh = [...wanted].filter((id) => !previous.has(id));
+  const capacityChanged = !sameCapacity(runtime.lastVirtualCapacity, next);
+
+  if (stale.length === 0 && fresh.length === 0 && !capacityChanged) return false;
+
   runtime.lastVirtualCapacity = next;
-  pi.registerVirtualModel<unknown>(virtualDefinition(runtime, next));
+  if (capacityChanged || fresh.length > 0) {
+    pi.registerVirtualModel<unknown>(virtualDefinition(runtime, next));
+  }
+  for (const id of stale) {
+    try {
+      registrar.unregisterVirtualModel?.(VIRTUAL_PROVIDER, id);
+    } catch {
+      // A missing unregister API or unknown id is harmless: the id cannot be
+      // routed anymore because `comboValuesOf` no longer resolves it.
+    }
+  }
+  for (const id of fresh) {
+    // `fresh` already carries full ids (`orchestrator-<name>`).
+    pi.registerVirtualModel<unknown>(virtualDefinition(runtime, next, id));
+  }
+  runtime.registeredComboIds = wanted;
   return true;
 }
 
@@ -278,6 +319,56 @@ export function validateActivationPreconditions(
   return { ok: true, error: undefined, config };
 }
 
+/** Preconditions for activating one named combo (routes + credentials). */
+export function validateComboActivationPreconditions(
+  pi: ExtensionAPI,
+  runtime: SessionRuntime,
+  ctx: ExtensionContext,
+  comboName: string,
+): ActivationPreconditionsResult {
+  const config = runtime.getEffectiveConfig(ctx.cwd);
+  const fail = (error: string): ActivationPreconditionsResult => ({ ok: false, error, config });
+
+  if (!config.enabled) {
+    return fail("Orchestrator is disabled in configuration. Run /orchestrator config.");
+  }
+  const combo = config.combos[comboName];
+  if (combo === undefined) {
+    const names = usableComboNames(config);
+    return fail(
+      names.length === 0
+        ? `Unknown combination "${comboName}". No usable combinations are configured; run /orchestrator config.`
+        : `Unknown combination "${comboName}". Available: ${names.join(", ")}.`,
+    );
+  }
+
+  const registry = ctx.modelRegistry as VirtualModelRegistryLike;
+  for (const role of ["planner", "executor"] as const) {
+    const route = combo[role];
+    if (route.provider === "" || route.model === "" || route.provider === VIRTUAL_PROVIDER) {
+      return fail(`Orchestrator ${role} model is not configured. Run /orchestrator config.`);
+    }
+    const physical = resolvePhysical(registry, route);
+    if (physical === undefined) {
+      return fail(
+        `Orchestrator ${role} model "${routeLabel(route)}" was not found in the model catalog. Run /orchestrator config.`,
+      );
+    }
+    let configured = false;
+    try {
+      configured = registry.hasConfiguredAuth(physical);
+    } catch {
+      configured = false;
+    }
+    if (!configured) {
+      return fail(
+        `No credentials configured for "${route.provider}" (${role} model). Run /login ${route.provider} or update /orchestrator config.`,
+      );
+    }
+  }
+  return { ok: true, error: undefined, config };
+}
+
 // ---------------------------------------------------------------------------
 // Model switching (P2-5: try/finally internalModelSwitch + boolean result)
 // ---------------------------------------------------------------------------
@@ -287,6 +378,7 @@ export async function switchToVirtualModel(
   pi: ExtensionAPI,
   runtime: SessionRuntime,
   ctx: ExtensionContext,
+  modelId: string = VIRTUAL_MODEL_ID,
 ): Promise<boolean> {
   const current = ctx.model;
   if (current !== undefined && !isVirtualModel(current)) {
@@ -299,7 +391,7 @@ export async function switchToVirtualModel(
 
   let virtual: Model<Api> | undefined;
   try {
-    virtual = ctx.modelRegistry.find(VIRTUAL_PROVIDER, VIRTUAL_MODEL_ID);
+    virtual = ctx.modelRegistry.find(VIRTUAL_PROVIDER, modelId);
   } catch {
     virtual = undefined;
   }
@@ -404,7 +496,16 @@ export function route(
 
   // Hot re-read: config changes take effect on the next request without reload.
   const config = runtime.getEffectiveConfig(ctx.cwd);
-  const routeConfig = config[targetRole];
+  // The selected virtual model names the combination: `orchestrator` reads
+  // the workspace-folded top-level routes, `orchestrator-<name>` reads
+  // `combos[name]` while sharing the global switch and thresholds.
+  const comboRoutes = comboValuesOf(config, request.model?.id ?? VIRTUAL_MODEL_ID);
+  if (comboRoutes === undefined) {
+    throw new Error(
+      `Orchestrator combination "${request.model?.id ?? VIRTUAL_MODEL_ID}" is not configured. Run /orchestrator config.`,
+    );
+  }
+  const routeConfig = comboRoutes[targetRole];
   if (
     routeConfig.provider === "" ||
     routeConfig.model === "" ||

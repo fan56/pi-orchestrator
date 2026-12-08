@@ -25,7 +25,7 @@ import {
 const LIMITS: RolePromptLimits = {
   executorStepCap: 30,
   toolFailThreshold: 2,
-  maxReviewRounds: 2,
+  maxReviewRounds: 10,
 };
 
 function state(overrides: Partial<RolePromptState> = {}): RolePromptState {
@@ -184,9 +184,30 @@ describe("plannerDenialReason - topic payload guards", () => {
 // ---------------------------------------------------------------------------
 
 describe("NOTICES", () => {
-  test("exposes the five notice kinds with English text", () => {
-    assert.deepEqual(Object.keys(NOTICES), ["handoff", "review", "progress", "toolFailures", "abortedSummary"]);
-    for (const text of [NOTICES.handoff, NOTICES.review, NOTICES.abortedSummary, NOTICES.progress(30), NOTICES.toolFailures(2)]) {
+  test("exposes the nine notice kinds with English text", () => {
+    assert.deepEqual(Object.keys(NOTICES), [
+      "handoff",
+      "review",
+      "progress",
+      "toolFailures",
+      "abortedSummary",
+      "comboNotConfigured",
+      "unknownCombo",
+      "resume",
+      "interceptQuestions",
+    ]);
+    for (const text of [
+      NOTICES.handoff,
+      NOTICES.review,
+      NOTICES.abortedSummary,
+      NOTICES.comboNotConfigured,
+      NOTICES.unknownCombo(["glm"]),
+      NOTICES.unknownCombo([]),
+      NOTICES.resume,
+      NOTICES.interceptQuestions,
+      NOTICES.progress(30),
+      NOTICES.toolFailures(2),
+    ]) {
       assert.match(text, /[A-Za-z]/);
       assert.doesNotMatch(text, /[\u3400-\u9fff]/);
     }
@@ -224,7 +245,9 @@ describe("renderRoleSystemSection - Planner first pass", () => {
     assert.match(text, /# <title>/);
     assert.match(text, /## Goal/);
     assert.match(text, /## Steps/);
-    assert.match(text, /## Verification/);
+    assert.match(text, /## Acceptance criteria/);
+    assert.match(text, /## Proof/);
+    assert.match(text, /## Re-plan triggers/);
     assert.match(text, /orchestrator_handoff\(plan\)/);
   });
 
@@ -259,7 +282,7 @@ describe("renderRoleSystemSection - Planner review", () => {
     assert.match(text, /<plan>/);
     assert.match(text, /# Fix core/);
     assert.match(text, /<\/plan>/);
-    assert.match(text, /Review round 1\/2/);
+    assert.match(text, /Review round 1\/10/);
     assert.match(text, /Trigger: the Executor finished its work/);
     assert.match(text, /Verify independently with read-only tools and `git_inspect`/);
   });
@@ -282,7 +305,7 @@ describe("renderRoleSystemSection - Planner review", () => {
   });
 
   test("forces a final answer when the Review Round limit is reached", () => {
-    const exhausted = renderRoleSystemSection(state({ ...reviewBase, reviewRound: 2 }), LIMITS);
+    const exhausted = renderRoleSystemSection(state({ ...reviewBase, reviewRound: 10 }), LIMITS);
     assert.match(exhausted, /Review Round limit reached/);
     assert.match(exhausted, /do not call `orchestrator_handoff` again/);
     assert.doesNotMatch(exhausted, /\*\*Send back\*\*/);

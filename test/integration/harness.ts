@@ -20,7 +20,7 @@
  * No module-level mutable state: all counters/maps are instance fields.
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -35,6 +35,7 @@ import type {
 export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 import type { OrchestratorConfigFile } from "../../src/core/types.ts";
 import { plainStyleTheme } from "../../src/tui/theme.ts";
+import { createOrchestratorExtension } from "../../index.ts";
 
 // ---------------------------------------------------------------------------
 // Public observation / configuration shapes
@@ -245,6 +246,19 @@ export class MockPiHarness {
   /** Consecutive return values of `pi.setModel()`; `true` is the default. */
   setModelResultQueue: boolean[] = [];
 
+  /**
+   * Decision-layer observation: when set, `ctx.modelRegistry` exposes
+   * `findOfType`/`classify` through these mocks so a test can count classify
+   * calls without a network.
+   */
+  classifierMock: {
+    findOfType(...args: unknown[]): unknown;
+    classify(...args: unknown[]): Promise<unknown>;
+  } | null = null;
+
+  /** Whether the extension factory has been applied to this harness. */
+  private extensionLoaded = false;
+
   /** Result of `ctx.ui.custom(...)`; `undefined` resolves immediately. */
   uiCustomResultQueue: unknown[] = [];
   /** Result of `pi.exec(...)`; a default empty success is used when empty. */
@@ -269,6 +283,12 @@ export class MockPiHarness {
   private readonly tools: MockToolRegistration[] = [];
   private readonly models = new Map<string, MockModel>();
   private virtualModels: MockModel[] = [];
+  /** Full virtual-model definitions with their route closures (test reads). */
+  readonly virtualRouteTable: {
+    provider: string;
+    id: string;
+    route: (request: Record<string, unknown>, ctx: unknown) => unknown;
+  }[] = [];
   private currentModel: MockModel | undefined;
   private thinkingLevel = "medium";
   private pendingMessages = false;
@@ -427,6 +447,46 @@ export class MockPiHarness {
 
   writeConfig(config: OrchestratorConfigFile): void {
     writeFileSync(this.configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  }
+
+  /** Test helper: read the raw config file text (JSON). */
+  readConfigForTest(): string {
+    try {
+      return readFileSync(this.configPath, "utf8");
+    } catch {
+      return "{}";
+    }
+  }
+
+  /** Test helper: apply the orchestrator extension factory once. */
+  loadExtensionForTest(): void {
+    if (this.extensionLoaded) return;
+    this.extensionLoaded = true;
+    const factory = createOrchestratorExtension({ configPath: this.configPath });
+    factory(this.pi as unknown as Parameters<typeof factory>[0]);
+  }
+
+  /**
+   * Test helper: expose a virtual-model route resolution exactly like the
+   * host's `resolveModel` would call it. Async: the route closure may be.
+   */
+  async routeVirtualModelForTest(request: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+    const model = request.model as Record<string, unknown> | undefined;
+    if (model === undefined) return undefined;
+    for (const definition of this.virtualRouteTable) {
+      if (definition.provider === readString(model, "provider") && definition.id === readString(model, "id")) {
+        return (await definition.route(request, this.getContext())) as Record<string, unknown>;
+      }
+    }
+    return undefined;
+  }
+
+  /** Test helper: inject a mock classifier pair into the model registry. */
+  injectClassifierForTest(mock: {
+    findOfType(...args: unknown[]): unknown;
+    classify(...args: unknown[]): Promise<unknown>;
+  }): void {
+    this.classifierMock = mock;
   }
 
   registerModel(model: MockModel): void {
@@ -904,6 +964,17 @@ export class MockPiHarness {
           (item) => harness.modelKey(item) !== harness.modelKey(model),
         );
         harness.virtualModels.push(model);
+        const route = definition.route;
+        if (typeof route === "function") {
+          const existing = harness.virtualRouteTable.findIndex((entry) => entry.provider === provider && entry.id === id);
+          const entry = {
+            provider,
+            id,
+            route: route as (request: Record<string, unknown>, ctx: unknown) => unknown,
+          };
+          if (existing >= 0) harness.virtualRouteTable[existing] = entry;
+          else harness.virtualRouteTable.push(entry);
+        }
       },
       unregisterVirtualModel: (provider: string, id: string): void => {
         harness.virtualModels = harness.virtualModels.filter(
@@ -997,6 +1068,14 @@ export class MockPiHarness {
         hasConfiguredAuth: (model: Record<string, unknown>) => {
           const found = harness.findModel(readString(model, "provider"), readString(model, "id"));
           return found?.hasAuth ?? false;
+        },
+        findOfType: (type: string, provider: string, id: string) =>
+          harness.classifierMock === null ? undefined : harness.classifierMock.findOfType(type, provider, id),
+        classify: async (...args: unknown[]) => {
+          if (harness.classifierMock === null) {
+            return { stopReason: "error", errorMessage: "no classifier mock", answers: {} };
+          }
+          return harness.classifierMock.classify(...args);
         },
       },
       // Real Pi exposes `ctx.model` as a live getter (runner.js:650); a plain

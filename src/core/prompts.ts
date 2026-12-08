@@ -32,6 +32,21 @@ export interface RolePromptState {
   readonly prev?: OrchestratorRole | null;
   /** Explicit override used by the runtime for the interrupted-recover path. */
   readonly interrupted?: boolean;
+  /**
+   * The decision layer's read of the executor's report (hint mode), consumed
+   * from `runtime.decisionReviewHint` by the hooks layer. Advisory only: the
+   * planner still decides, and the absence of this field is the
+   * pre-decision-layer behaviour verbatim.
+   */
+  readonly reviewHint?: string;
+  /**
+   * The decision layer's classification notice for the current user turn
+   * (from `runtime.decisionClassifyNotice`). Rendered on the first pass only;
+   * the planner still emits its own marker line.
+   */
+  readonly decisionNotice?: string;
+  /** The decision layer's goal hint (from `runtime.decisionGoalHint`). */
+  readonly decisionHint?: string;
 }
 
 /** Effective numeric Guardrails from the resolved configuration. */
@@ -56,6 +71,16 @@ export const NOTICES = {
     `The Executor hit ${count} consecutive tool failures. Review the work, then hand back with notes via orchestrator_handoff or give the user the final answer.`,
   abortedSummary:
     "Orchestration completed: Executor delivered the work, and the Planner's final reply was interrupted during review.",
+  comboNotConfigured:
+    "Orchestrator not activated: the selected combination has no complete Planner and Executor routes. Running as the Planner model only.",
+  unknownCombo: (names: readonly string[]) =>
+    names.length === 0
+      ? 'Unknown combination. No usable combinations are configured; run /orchestrator config and use plain "/orchestrator on".'
+      : `Unknown combination. Available: ${names.join(", ")}.`,
+  resume:
+    "Resume notice: the Planner's last reply ended without a handoff and without stating a delivery, so the loop is continuing instead of stopping. Carry on from the first todo that is not `completed`. If the work is now truly finished, report it with explicit delivery wording (what changed, how it was verified) — the Planner reviews that report.",
+  interceptQuestions:
+    "Your reply wrote the questions into the body instead of asking them. Re-ask them now with a single `ask_user_question` call carrying the whole batch, then wait for the answers. Do not write them into prose again.",
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -78,7 +103,7 @@ Do not probe a denied tool: the Guardrail denial lands in the transcript and mis
 \`git_inspect\` cannot build, test, stage or commit: use it to observe repository state, and put verification commands in the Plan for the Executor to run.`;
 
 const PLAN_FORMAT = `### Plan format
-Write a Markdown Plan that starts with a \`# \` heading and contains these three sections:
+Write a Markdown Plan that starts with a \`# \` heading and contains these five sections:
 \`\`\`md
 # <title>
 ## Goal
@@ -86,8 +111,12 @@ Write a Markdown Plan that starts with a \`# \` heading and contains these three
 ## Steps
 1. <action> — verify: <command or check>
 2. ...
-## Verification
-- <observable checks that prove the Goal is met>
+## Acceptance criteria
+- <observable, checkable>
+## Proof
+<required | none — required when the change has a runtime surface; the Executor then runs the proof-it-works skill and reports evidence files under the proof root>
+## Re-plan triggers
+- <condition under which the Executor must stop and return instead of continuing>
 \`\`\`
 Keep it under 60 lines and ${PLAN_MAX_CHARS} characters (longer plans are cut). Call \`orchestrator_handoff(plan)\` once after writing it — exactly one Handoff per Plan.`;
 
@@ -127,11 +156,24 @@ export function plannerSection(state: RolePromptState, limits: RolePromptLimits)
       "",
       "## Requirement audit (first pass)",
       "Before writing a Plan, audit the request against the user's intent:",
-      "- Explore with read-only tools only (read / grep / find / ls / git_inspect); do not edit files or run commands.",
-      "- Raise every clarification through `ask_user_question` rather than asking in the reply body; if the user declines or is unavailable, proceed with the best evidence-based assumption and state it in the Plan.",
-      "- If the request depends on material you cannot read, add a Verification step for the Executor instead of guessing.",
+      "- Explore with read-only tools only (read / grep / glob / git_inspect / web_search / web_fetch); do not edit files or run commands.",
+      "- Emit your own classification marker on its own line as exactly `Classification: request|change|unrelated|status|cancel` — a decision-layer notice, when present below, is only an input to this line.",
+      "- Raise every clarification through `ask_user_question` rather than asking in the reply body; a question written into prose is dropped, not asked. If the user declines or is unavailable, proceed with the best evidence-based assumption and state it in the Plan.",
+      "- If the request depends on material you cannot read, add a verification step for the Executor instead of guessing.",
+      "",
+      "## Session goal",
+      "A goal is the loop's completion contract across plans. When the task will span more than one handoff (a multi-step build, a migration, anything the Executor may need several review rounds for), agree the goal with the user before writing the Plan:",
+      "- call `ask_user_question` with the objective text you propose and the **observable** done condition (what the user can check to call it finished);",
+      "- once the user confirms, call `create_goal` with that objective;",
+      "- if the user skips the question, do not create a goal — the loop then falls back to its plan-only completion rules.",
       "",
     );
+    if (state.decisionNotice !== undefined || state.decisionHint !== undefined) {
+      parts.push("### Decision layer");
+      if (state.decisionNotice !== undefined) parts.push(state.decisionNotice);
+      if (state.decisionHint !== undefined) parts.push(state.decisionHint);
+      parts.push("");
+    }
     if (isInterrupted(state)) parts.push(INTERRUPTED, "");
     parts.push(PLAN_FORMAT);
     return parts.join("\n");
@@ -144,8 +186,14 @@ export function plannerSection(state: RolePromptState, limits: RolePromptLimits)
     "## Review context",
     `Review round ${state.reviewRound}/${limits.maxReviewRounds}.`,
     reviewTrigger(state, limits),
+    // Proof discipline (0.2.0): a plan that declared `Proof: required` must
+    // be accepted only with cited evidence files.
+    "If the Plan declared `Proof: required`, the report must cite evidence files under the proof root; no evidence means the work is not accepted — send back.",
     "",
   );
+  if (state.reviewHint !== undefined && state.reviewHint !== "") {
+    parts.push("### Decision layer", state.reviewHint, "");
+  }
   if (state.notes != null && state.notes !== "") {
     parts.push("<review_notes>", state.notes, "</review_notes>", "");
   }
@@ -170,6 +218,9 @@ export function plannerSection(state: RolePromptState, limits: RolePromptLimits)
 /** Executor, with the Plan and optional review notes from the Planner. */
 export function executorSection(state: RolePromptState, limits: RolePromptLimits): string {
   const plan = state.plan ?? "";
+  const proofLine = /(^|\n)##\s*Proof\s*\n/.test(plan)
+    ? "- The Plan declares a Proof section — if it says `required`, run the `proof-it-works` skill before claiming done: capture reproducible evidence (commands, outputs, screenshots) and cite the evidence files in your final report. Its PASS-BY-USER / USER-JUDGMENT paths need the user: do NOT call ask_user_question — stop and report the pending question to the Planner."
+    : "";
   const parts: string[] = [
     COMMON,
     "",
@@ -179,13 +230,16 @@ export function executorSection(state: RolePromptState, limits: RolePromptLimits
     "- Work step by step; run each step's verification before moving on and base your report on evidence, not intent.",
     "- Keep your progress synced with `todo_write`: set the current step `in_progress` and every finished step `completed` so the Phase Card shows live progress.",
     "- Do not emit redundant commentary or status chatter between tool calls; invoke tools directly and only produce a concise report when blocked or finished",
+  ];
+  if (proofLine !== "") parts.push(proofLine);
+  parts.push(
     "- Blocked, or a re-plan condition fires → stop immediately with no tool call and report to the Planner; do not address the user or ask for confirmation.",
     "- Do not call `orchestrator_handoff` (Planner only). Reaching the step Guardrail (" +
       `${limits.executorStepCap} steps) or the tool-failure Guardrail (${limits.toolFailThreshold} consecutive failures) returns control to the Planner automatically.`,
     "- **Done** — a final reply to the Planner summarizing what changed, how it was verified and what remains open, with no tool call. That reply returns control to the Planner.",
     "",
     "## Plan",
-  ];
+  );
   if (state.planTruncated === true) parts.push("(truncated to the length limit — the tail is missing)");
   parts.push("<plan>", plan, "</plan>");
   if (state.notes != null && state.notes !== "") {

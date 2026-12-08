@@ -11,6 +11,11 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { decisionCaller } from "./src/core/decision/caller.ts";
+import type { DecisionCallerDeps, DecisionRegistryLike } from "./src/core/decision/caller.ts";
+import { DecisionLog } from "./src/core/decision/log.ts";
+import { quotaRouteKey, QuotaService } from "./src/runtime/quota-service.ts";
+import type { QuotaWindow } from "./src/core/quota.ts";
 import { ENTRY_PHASE_SEAL, ENTRY_ROLE, MSG_NOTICE } from "./src/core/types.ts";
 import { ConfigStore } from "./src/infra/config-store.ts";
 import { registerOrchestratorCommands } from "./src/runtime/commands.ts";
@@ -99,10 +104,75 @@ export function createOrchestratorExtension(
       syncVirtualModelCapacity: (ctx) => {
         syncVirtualModelCapacity(pi, runtime, ctx);
       },
+      getDecisionStats: () => decisionCallerInstance.getStats(),
     });
 
     // 7. Lifecycle hooks. All sibling modules are injected as closures bound
     //    to this runtime; `hooks.ts` never imports them directly.
+    //
+    //    Decision layer (dsh-orchestrator 0.8.0 alignment): one log + one
+    //    caller per extension instance. `ctx.cwd` is captured by every hook
+    //    callback below, so the caller's config getter can resolve the
+    //    effective config lazily; the host registry is picked up on first
+    //    sight and then served to the caller through a mutable cell.
+    let lastRegistry: DecisionRegistryLike | null = null;
+    let lastQuotaRegistry: unknown = null;
+    let lastCwd = "";
+    const decisionLog = new DecisionLog();
+    const callerDeps: DecisionCallerDeps = {
+      config: () => {
+        const cfg = runtime.getEffectiveConfig(lastCwd);
+        return {
+          decisionEnabled: cfg.decisionEnabled,
+          decisionClassify: cfg.decisionClassify,
+          decisionReview: cfg.decisionReview,
+          decisionGoal: cfg.decisionGoal,
+          decisionBackend: cfg.decisionBackend,
+          decisionModel: cfg.decisionModel,
+          decisionTimeoutMs: cfg.decisionTimeoutMs,
+        };
+      },
+      registry: null,
+    };
+    const decisionCallerInstance = decisionCaller(callerDeps);
+
+    // Quota chip service (0.2.0): master switch from the effective config;
+    // the route is the current role's selection resolved through the host
+    // registry. Off = the service answers empty with zero I/O.
+    const quotaService = new QuotaService({
+      enabled: () => runtime.getEffectiveConfig(lastCwd).quotaEnabled,
+      route: () => {
+        const registry = lastQuotaRegistry as import("./src/runtime/quota-service.ts").QuotaRegistryLike | null;
+        if (registry === null) return null;
+        const cfg = runtime.getEffectiveConfig(lastCwd);
+        const role = runtime.getState().role === "executor" ? "executor" : "planner";
+        const selection = runtime.getState().selection;
+        const provider = selection?.provider ?? cfg[role].provider;
+        const modelId = selection?.model ?? cfg[role].model;
+        if (provider === "" || modelId === "") return null;
+        return { registry, provider, modelId };
+      },
+    });
+    // A bounded per-frame snapshot for the dock chip: refreshed at most once
+    // per 30s window, otherwise the last windows are reused.
+    let quotaCache: { readonly at: number; readonly windows: readonly QuotaWindow[] } | undefined;
+    const quotaWindowsForDock = (): readonly QuotaWindow[] | undefined => {
+      if (runtime.getEffectiveConfig(lastCwd).quotaEnabled !== true) return undefined;
+      const now = Date.now();
+      if (quotaCache === undefined || now - quotaCache.at > 30_000) {
+        const provider = runtime.getState().selection?.provider ?? "";
+        const modelId = runtime.getState().selection?.model ?? "";
+        void quotaService
+          .quotaFor(quotaRouteKey(provider, modelId))
+          .then((reply) => {
+            quotaCache = { at: Date.now(), windows: reply.windows };
+          })
+          .catch(() => {});
+        if (quotaCache === undefined) return undefined;
+      }
+      return quotaCache.windows;
+    };
+
     registerOrchestratorHooks(pi, runtime, {
       probeOptionalTools: () => {
         probeAndRegisterOptionalTools(pi, runtime, {
@@ -112,12 +182,22 @@ export function createOrchestratorExtension(
         });
       },
       syncVirtualModelCapacity: (ctx) => {
+        lastCwd = ctx.cwd ?? lastCwd;
+        if (lastRegistry === null) {
+          lastRegistry = ctx.modelRegistry as unknown as DecisionRegistryLike;
+          callerDeps.registry = lastRegistry;
+        }
+        if (lastQuotaRegistry === null) {
+          lastQuotaRegistry = ctx.modelRegistry as unknown;
+        }
         syncVirtualModelCapacity(pi, runtime, ctx);
       },
       ensureDockMounted: (ctx) => {
-        ensureDockMounted(ctx, runtime);
+        lastCwd = ctx.cwd ?? lastCwd;
+        ensureDockMounted(ctx, runtime, quotaWindowsForDock);
       },
       validateActivationPreconditions: (ctx): ActivationPreconditionResult => {
+        lastCwd = ctx.cwd ?? lastCwd;
         const result = validateActivationPreconditions(pi, runtime, ctx);
         return result.ok ? true : { valid: false, reason: result.error };
       },
@@ -126,6 +206,8 @@ export function createOrchestratorExtension(
       // role entry lands; hooks.ts awaits this callback.
       switchToVirtualModel: (ctx) => switchToVirtualModel(pi, runtime, ctx),
       isVirtualModel: (model) => isVirtualModel(model),
+      decisionCaller: () => decisionCallerInstance,
+      decisionLog: () => decisionLog,
     });
 
     // 8. Spinner coupling. Start on `agent_start` (P1-10): a `_prepareRun()`

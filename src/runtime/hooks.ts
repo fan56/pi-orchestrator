@@ -69,6 +69,8 @@ import {
   projectContextWithSystem,
 } from "./tool-visibility.ts";
 import type { ToolInfoLike } from "./tool-visibility.ts";
+import type { DecisionCaller } from "../core/decision/caller.ts";
+import type { DecisionLog } from "../core/decision/log.ts";
 import type { SessionRuntime } from "./session-runtime.ts";
 
 // ---------------------------------------------------------------------------
@@ -108,8 +110,15 @@ export interface OrchestratorHookCallbacks {
   switchToPhysicalFallback(ctx: ExtensionContext): boolean | Promise<boolean>;
   /** P1-1: switch into the virtual model before writing an `activate` entry. */
   switchToVirtualModel?(ctx: ExtensionContext): Promise<boolean>;
-  /** True only for this extension's `orchestrator/orchestrator` virtual model. */
+  /** True only for this extension's `orchestrator/orchestrator*` virtual models. */
   isVirtualModel(model: VirtualModelLike | undefined): boolean;
+  /**
+   * The decision-layer caller, or `null` when the host registry is absent.
+   * Every call is fire-and-forget from the loop's perspective (fail-open).
+   */
+  decisionCaller?(): DecisionCaller | null;
+  /** Local decisions.jsonl telemetry, or `null` when disabled. */
+  decisionLog?(): DecisionLog | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +344,35 @@ function capText(text: string, limit: number): string {
   return text.length > limit ? text.slice(0, limit) : text;
 }
 
+/** Cap on the classify/goal de-dup indexes (P2-7 style bounding). */
+const DECISION_DEDUP_CAP = 2000;
+
+/**
+ * Stable synthetic id for a user prompt. The 1.8.0 `before_agent_start` user
+ * event carries only the prompt text (no message id), so the text itself is
+ * hashed (FNV-1a 32-bit + length). A collision requires the same text twice,
+ * which dsh treats as "cannot be proven new → skip" anyway.
+ */
+function promptIdentity(prompt: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < prompt.length; index += 1) {
+    hash ^= prompt.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `prompt:${(hash >>> 0).toString(36)}:${prompt.length}`;
+}
+
+/** Cap a Set used as a de-dup index, dropping oldest-first (insertion order). */
+function capDedupIndex(index: Set<string>): void {
+  if (index.size <= DECISION_DEDUP_CAP) return;
+  let excess = index.size - DECISION_DEDUP_CAP;
+  for (const value of index) {
+    if (excess <= 0) break;
+    index.delete(value);
+    excess -= 1;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Wiring
 // ---------------------------------------------------------------------------
@@ -452,6 +490,96 @@ export function registerOrchestratorHooks(
     return { type: "custom_message", customType: MSG_NOTICE, content, display: false, details };
   }
 
+  // -- decision layer (all fire-and-forget: the loop never awaits) ----------
+
+  /** The executor report cap sent to the review screener. */
+  const REVIEW_REPORT_MAX_CHARS = 4000;
+
+  function decisionTelemetry(
+    site: "classify" | "review" | "goal",
+    messageId: string | undefined,
+    result: Awaited<ReturnType<DecisionCaller["classify"]>>,
+  ): void {
+    const log = callbacks.decisionLog?.();
+    if (log === undefined || log === null) return;
+    try {
+      log.append({
+        site,
+        kind: result.kind,
+        ...(messageId !== undefined ? { messageId } : {}),
+        ...(result.kind === "failed" ? { code: result.code } : {}),
+        ...(result.kind === "ok"
+          ? {
+              confidence: result.confidence,
+              latencyMs: result.latencyMs,
+              model: result.model,
+              truncated: result.truncated,
+            }
+          : {}),
+      });
+    } catch {
+      // Telemetry never affects the loop.
+    }
+  }
+
+  /**
+   * Classify + goal-check a user turn. De-duplicated per message identity:
+   * the host may re-present the same prompt (steer/follow-up), and a message
+   * that cannot be proven new is skipped rather than re-billed (dsh parity).
+   */
+  function classifyUserTurn(prompt: string): void {
+    const caller = callbacks.decisionCaller?.();
+    if (caller === undefined || caller === null) return;
+    const messageId = promptIdentity(prompt);
+    const classified = runtime.classifiedMessageIds;
+    if (classified.has(messageId)) return;
+    classified.set(messageId, "classify");
+    if (classified.size > DECISION_DEDUP_CAP) {
+      for (const key of classified.keys()) {
+        if (classified.size <= DECISION_DEDUP_CAP) break;
+        classified.delete(key);
+      }
+    }
+
+    void caller
+      .classify(prompt, messageId)
+      .then((result) => {
+        decisionTelemetry("classify", messageId, result);
+        const notice = caller.classifyNotice(result);
+        if (notice !== undefined) runtime.decisionClassifyNotice = notice;
+      })
+      .catch(() => {});
+
+    // The goal gate keeps its own de-dup so a classify-only config never
+    // consumes the goal identity.
+    if (!runtime.goalAskedMessageIds.has(messageId)) {
+      runtime.goalAskedMessageIds.add(messageId);
+      capDedupIndex(runtime.goalAskedMessageIds);
+      void caller
+        .goal(prompt)
+        .then((result) => {
+          decisionTelemetry("goal", messageId, result);
+          const hint = caller.goalHint(result);
+          if (hint !== undefined) runtime.decisionGoalHint = hint;
+        })
+        .catch(() => {});
+    }
+  }
+
+  /** Pre-screen the executor report before the planner's review step. */
+  function prefetchReviewHint(report: string, plan: string | null): void {
+    const caller = callbacks.decisionCaller?.();
+    if (caller === undefined || caller === null) return;
+    void caller
+      .review(capText(report, REVIEW_REPORT_MAX_CHARS), plan)
+      .then((result) => {
+        decisionTelemetry("review", undefined, result);
+        const hint = caller.reviewHint(result);
+        runtime.decisionReviewHint = hint ?? null;
+      })
+      .catch(() => {});
+  }
+
   // -- session lifecycle ----------------------------------------------------
 
   pi.on("session_start", async (_event, ctx) => {
@@ -472,6 +600,11 @@ export function registerOrchestratorHooks(
     if (ctx.mode === "tui") await callbacks.ensureDockMounted(ctx);
     await callbacks.syncVirtualModelCapacity(ctx);
     syncHiddenThinking(ctx);
+    // Decision telemetry: create the parent dir + one retention sweep per day.
+    const decisionLog = callbacks.decisionLog?.();
+    if (decisionLog !== undefined && decisionLog !== null) {
+      decisionLog.initialize(runtime.getEffectiveConfig(ctx.cwd).decisionLogRetentionDays);
+    }
     const warning = runtime.consumeConfigWarning();
     if (warning !== null) ctx.ui.notify(warning, "warning");
     runtime.requestRender();
@@ -654,6 +787,9 @@ export function registerOrchestratorHooks(
     }
 
     if (state.role !== null && !justActivated && event.messageType === "user") {
+      // Decision layer: classify + goal-check the incoming turn. Fire-and-
+      // forget — the loop's timing never depends on the decision model.
+      if (event.messageType === "user") classifyUserTurn(event.prompt);
       // An interrupted Executor is encoded through `prev: "executor"` on the
       // new entry; prompts.ts `isInterrupted()` reads exactly that invariant.
       if (state.plan === null && state.activeCard !== null && state.activeCard.kind === "phase" && !state.activeCard.closed) {
@@ -706,7 +842,29 @@ export function registerOrchestratorHooks(
       extensionSourcePath: runtime.extensionSourcePath,
       role: state.role,
     });
-    const rolePrompt = renderRoleSystemSection(state, limits(ctx));
+    // Decision-layer hints (fail-open): consumed once, then cleared so a
+    // stale hint can never leak into a later prompt.
+    const reviewHint = runtime.decisionReviewHint;
+    const classifyNotice = runtime.decisionClassifyNotice;
+    const goalHint = runtime.decisionGoalHint;
+    runtime.decisionReviewHint = null;
+    runtime.decisionClassifyNotice = null;
+    runtime.decisionGoalHint = null;
+    const rolePrompt = renderRoleSystemSection(
+      {
+        ...state,
+        ...(state.role === "planner" && state.plan === null && classifyNotice !== null
+          ? { decisionNotice: classifyNotice }
+          : {}),
+        ...(state.role === "planner" && state.plan === null && goalHint !== null
+          ? { decisionHint: goalHint }
+          : {}),
+        ...(state.role === "planner" && state.plan !== null && reviewHint !== null
+          ? { reviewHint }
+          : {}),
+      },
+      limits(ctx),
+    );
     return { messages: projectContextWithSystem(event.messages, { hiddenToolNames: hiddenTools, rolePrompt }) };
   });
 
@@ -966,6 +1124,10 @@ export function registerOrchestratorHooks(
       // Planner sends the work back. A normal Executor -> Review transition
       // keeps the current round.
       const reviewRound = state.reviewRound;
+      // Decision layer: pre-screen the executor's report fire-and-forget; the
+      // hint lands in runtime.decisionReviewHint for the planner's review
+      // prompt (rendered on the next step).
+      prefetchReviewHint(state.lastStepText, state.plan);
       runtime.stageBoundaryTransition({
         role: "planner",
         reason: "review",

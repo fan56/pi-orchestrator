@@ -140,7 +140,7 @@ function makeOrchestratorConfig(plannerModel, executorModel) {
     executor: { provider: executorModel.provider, model: executorModel.id, effort: "" },
     executorStepCap: 30,
     toolFailThreshold: 2,
-    maxReviewRounds: 2,
+    maxReviewRounds: 10,
     workspaces: {},
   };
 }
@@ -875,7 +875,7 @@ async function proofBReview() {
   const done = roleEntries.at(-1);
   expect("B-review-a one send-back ends with reviewRound 1 (not 3)", done?.data?.reason === "done" && done?.data?.reviewRound === 1, `reason=${done?.data?.reason} reviewRound=${done?.data?.reviewRound}`);
   const reviewSections = run.outbound.map((entry) => entry.roleSection).filter((sectionText) => sectionText.includes("## Review context"));
-  expect("B-review-b role prompt shows Review round 1/2 and never 3/2", reviewSections.some((sectionText) => sectionText.includes("Review round 1/2")) && !reviewSections.some((sectionText) => sectionText.includes("Review round 3/2")), `sections=${JSON.stringify(reviewSections.map((s) => s.match(/Review round \d+\/\d+\./)?.[0] ?? "missing"))}`);
+  expect("B-review-b role prompt shows Review round 1/10 and never 11/10", reviewSections.some((sectionText) => sectionText.includes("Review round 1/10")) && !reviewSections.some((sectionText) => sectionText.includes("Review round 11/10")), `sections=${JSON.stringify(reviewSections.map((s) => s.match(/Review round \d+\/\d+\./)?.[0] ?? "missing"))}`);
   const folded = run.foldOrchestratorBranch(branch);
   const banner = [...folded.cardsByEntryId.values()].find((card) => card.kind === "banner");
   expect("B-review-c banner reports 2 rounds for one send-back", banner?.reviewRound === 1, `reviewRound=${banner?.reviewRound}`);
@@ -1051,7 +1051,7 @@ async function proofBConfig() {
   const brokenStore = new ConfigStore(configPath);
   const broken = brokenStore.load();
   const backups = (await import("node:fs")).readdirSync(agentDir).filter((name) => name.includes(".corrupt-"));
-  expect("B-config-d syntactically corrupt JSON is backed up and degrades to defaults", backups.length === 1 && typeof broken.warning === "string" && broken.config.planner.provider === "" && broken.config.executor.model === "" && broken.config.maxReviewRounds === 2, `backups=${backups.length} warning=${JSON.stringify(broken.warning ?? null)} planner=${JSON.stringify(broken.config.planner)}`);
+  expect("B-config-d syntactically corrupt JSON is backed up and degrades to defaults", backups.length === 1 && typeof broken.warning === "string" && broken.config.planner.provider === "" && broken.config.executor.model === "" && broken.config.maxReviewRounds === 10, `backups=${backups.length} warning=${JSON.stringify(broken.warning ?? null)} planner=${JSON.stringify(broken.config.planner)}`);
 }
 
 // ---------------------------------------------------------------------------

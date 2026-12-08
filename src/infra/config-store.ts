@@ -74,8 +74,22 @@ const NUMBER_FIELDS = [
   "executorStepCap",
   "toolFailThreshold",
   "maxReviewRounds",
+  "decisionTimeoutMs",
+  "decisionReviewThreshold",
+  "decisionLogRetentionDays",
 ] as const;
 const ROUTE_FIELDS = ["provider", "model", "effort"] as const;
+/** New 0.2.0 boolean/enum leaves surfaced by the degradation warning. */
+const FLAG_FIELDS = [
+  "quotaEnabled",
+  "decisionEnabled",
+  "decisionClassify",
+  "decisionReview",
+  "decisionGoal",
+  "decisionBackend",
+  "decisionModel",
+  "decisionReviewMode",
+] as const;
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -93,6 +107,24 @@ function degradationWarning(parsed: Record<string, unknown>, config: Orchestrato
   const degraded: string[] = [];
   for (const field of ["enabled", "workspaceScoped", ...NUMBER_FIELDS] as const) {
     if (!Object.is(parsed[field], config[field])) degraded.push(field);
+  }
+  for (const field of FLAG_FIELDS) {
+    const raw = parsed[field];
+    const effective = config[field];
+    // Absent on a 0.1.x file is legal (defaults apply), so only a present
+    // field whose value was replaced is reported.
+    if (raw !== undefined && !Object.is(raw, effective)) degraded.push(field);
+  }
+  const rawCombos = parsed.combos;
+  if (rawCombos !== undefined) {
+    const combos = config.combos ?? {};
+    if (!isRecord(rawCombos)) {
+      degraded.push("combos");
+    } else {
+      for (const key of Object.keys(rawCombos)) {
+        if (!Object.prototype.hasOwnProperty.call(combos, key)) degraded.push(`combos.${key}`);
+      }
+    }
   }
   for (const role of ["planner", "executor"] as const) {
     const raw = parsed[role];
@@ -150,6 +182,7 @@ function cloneDefaultConfig(): OrchestratorConfigFile {
     planner: { ...DEFAULT_ORCHESTRATOR_CONFIG.planner },
     executor: { ...DEFAULT_ORCHESTRATOR_CONFIG.executor },
     workspaces: {},
+    combos: {},
   };
 }
 

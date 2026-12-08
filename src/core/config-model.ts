@@ -8,8 +8,23 @@
  */
 
 import { DEFAULT_ORCHESTRATOR_CONFIG, DEFAULT_ROUTE_CONFIG, isEffortValue } from "./schema.ts";
-import { EXECUTOR_STEP_CAP, MAX_REVIEW_ROUNDS, TOOL_FAIL_THRESHOLD } from "./types.ts";
-import type { OrchestratorConfigFile, RouteConfig, WorkspaceOverride } from "./types.ts";
+import {
+  DECISION_LOG_RETENTION_DAYS,
+  DECISION_REVIEW_THRESHOLD,
+  DECISION_TIMEOUT_MS,
+  EXECUTOR_STEP_CAP,
+  MAX_REVIEW_ROUNDS,
+  TOOL_FAIL_THRESHOLD,
+} from "./types.ts";
+import type {
+  ComboConfig,
+  DecisionBackendId,
+  DecisionModelId,
+  DecisionReviewMode,
+  OrchestratorConfigFile,
+  RouteConfig,
+  WorkspaceOverride,
+} from "./types.ts";
 
 // ---------------------------------------------------------------------------
 // Virtual model identity (architecture §4.1)
@@ -54,6 +69,19 @@ export interface EffectiveConfig {
   readonly executorStepCap: number;
   readonly toolFailThreshold: number;
   readonly maxReviewRounds: number;
+  /** Named combos from the global layer (never workspace-overridden). */
+  readonly combos: Readonly<Record<string, ComboConfig>>;
+  readonly quotaEnabled: boolean;
+  readonly decisionEnabled: boolean;
+  readonly decisionClassify: boolean;
+  readonly decisionReview: boolean;
+  readonly decisionGoal: boolean;
+  readonly decisionBackend: DecisionBackendId;
+  readonly decisionModel: DecisionModelId;
+  readonly decisionTimeoutMs: number;
+  readonly decisionReviewMode: DecisionReviewMode;
+  readonly decisionReviewThreshold: number;
+  readonly decisionLogRetentionDays: number;
   /** Normalized cwd this snapshot was resolved for. */
   readonly workspaceKey: string;
   readonly hasWorkspaceOverride: boolean;
@@ -131,6 +159,13 @@ export function resolveEffectiveConfig(
   const planner = mergeRoute(file.planner, override?.planner);
   const executor = mergeRoute(file.executor, override?.executor);
 
+  const combos: Record<string, ComboConfig> = {};
+  if (file.combos !== undefined) {
+    for (const [name, combo] of Object.entries(file.combos)) {
+      combos[name] = { planner: { ...combo.planner }, executor: { ...combo.executor } };
+    }
+  }
+
   return {
     enabled: override?.enabled ?? file.enabled,
     workspaceScoped: file.workspaceScoped,
@@ -139,6 +174,18 @@ export function resolveEffectiveConfig(
     executorStepCap: override?.executorStepCap ?? file.executorStepCap,
     toolFailThreshold: override?.toolFailThreshold ?? file.toolFailThreshold,
     maxReviewRounds: override?.maxReviewRounds ?? file.maxReviewRounds,
+    combos,
+    quotaEnabled: file.quotaEnabled === true,
+    decisionEnabled: file.decisionEnabled === true,
+    decisionClassify: file.decisionClassify === true,
+    decisionReview: file.decisionReview === true,
+    decisionGoal: file.decisionGoal === true,
+    decisionBackend: file.decisionBackend ?? "",
+    decisionModel: file.decisionModel ?? "",
+    decisionTimeoutMs: file.decisionTimeoutMs ?? DECISION_TIMEOUT_MS.default,
+    decisionReviewMode: file.decisionReviewMode ?? "hint",
+    decisionReviewThreshold: file.decisionReviewThreshold ?? DECISION_REVIEW_THRESHOLD.default,
+    decisionLogRetentionDays: file.decisionLogRetentionDays ?? DECISION_LOG_RETENTION_DAYS.default,
     workspaceKey,
     hasWorkspaceOverride: override !== undefined,
     sources: {
@@ -151,6 +198,24 @@ export function resolveEffectiveConfig(
       maxReviewRounds: override?.maxReviewRounds !== undefined ? "workspace" : "global",
     },
   };
+}
+
+/**
+ * Routes of one virtual model id. `orchestrator` reads the (workspace-folded)
+ * top-level routes; `orchestrator-<name>` reads `combos[name]` but keeps the
+ * global enable switch and thresholds. `undefined` = not a usable id.
+ */
+export function comboValuesOf(
+  config: EffectiveConfig,
+  modelId: string,
+): { readonly planner: RouteConfig; readonly executor: RouteConfig } | undefined {
+  if (modelId === VIRTUAL_MODEL_ID) return { planner: config.planner, executor: config.executor };
+  if (!modelId.startsWith(`${VIRTUAL_MODEL_ID}-`)) return undefined;
+  const name = modelId.slice(VIRTUAL_MODEL_ID.length + 1);
+  if (name === "") return undefined;
+  const combo = config.combos[name];
+  if (combo === undefined) return undefined;
+  return { planner: combo.planner, executor: combo.executor };
 }
 
 /** Planner and Executor must differ as a full `provider + model + effort` triple. */
@@ -242,7 +307,58 @@ export function validateEffectiveConfig(effective: EffectiveConfig): ConfigValid
   pushRangeError(errors, "toolFailThreshold", effective.toolFailThreshold, TOOL_FAIL_THRESHOLD);
   pushRangeError(errors, "maxReviewRounds", effective.maxReviewRounds, MAX_REVIEW_ROUNDS);
 
+  // Named combos: both routes must be complete and differ from each other.
+  // They share the global switch and thresholds, so only route shape matters.
+  for (const [name, combo] of Object.entries(effective.combos)) {
+    for (const role of ROLES) {
+      const route = combo[role];
+      if (route.provider === VIRTUAL_PROVIDER) {
+        errors.push({
+          field: `combos.${name}.${role}.provider`,
+          message: `${role}: the virtual '${VIRTUAL_PROVIDER}' provider cannot be used as a route.`,
+        });
+      } else if (route.provider === "") {
+        errors.push({ field: `combos.${name}.${role}.provider`, message: `${role}: provider is required.` });
+      }
+      if (route.model === "") {
+        errors.push({ field: `combos.${name}.${role}.model`, message: `${role}: model is required.` });
+      }
+      if (!isEffortValue(route.effort)) {
+        errors.push({
+          field: `combos.${name}.${role}.effort`,
+          message: `${role}: effort must be empty or one of the seven thinking levels.`,
+        });
+      }
+    }
+    if (
+      combo.planner.provider !== "" &&
+      combo.planner.model !== "" &&
+      combo.executor.provider !== "" &&
+      combo.executor.model !== "" &&
+      sameRouteConfig(combo.planner, combo.executor)
+    ) {
+      errors.push({
+        field: `combos.${name}`,
+        message: "Planner and Executor must use different provider/model/effort routes.",
+      });
+    }
+  }
+
   return { valid: errors.length === 0, errors };
+}
+
+/** Names of combos whose two routes are complete and differ. */
+export function usableComboNames(config: EffectiveConfig): string[] {
+  const names: string[] = [];
+  for (const [name, combo] of Object.entries(config.combos)) {
+    const complete =
+      combo.planner.provider !== "" &&
+      combo.planner.model !== "" &&
+      combo.executor.provider !== "" &&
+      combo.executor.model !== "";
+    if (complete && !sameRouteConfig(combo.planner, combo.executor)) names.push(name);
+  }
+  return names.sort((a, b) => a.localeCompare(b));
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +382,18 @@ export interface ConfigPatch {
   readonly executorStepCap?: number | null;
   readonly toolFailThreshold?: number | null;
   readonly maxReviewRounds?: number | null;
+  /** Global-only 0.2.0 leaves; workspace patches ignore them. */
+  readonly quotaEnabled?: boolean | null;
+  readonly decisionEnabled?: boolean | null;
+  readonly decisionClassify?: boolean | null;
+  readonly decisionReview?: boolean | null;
+  readonly decisionGoal?: boolean | null;
+  readonly decisionBackend?: string | null;
+  readonly decisionModel?: string | null;
+  readonly decisionTimeoutMs?: number | null;
+  readonly decisionReviewMode?: string | null;
+  readonly decisionReviewThreshold?: number | null;
+  readonly decisionLogRetentionDays?: number | null;
 }
 
 interface MutableRouteOverride {
@@ -284,6 +412,32 @@ interface MutableOverride {
 }
 
 const NUMBER_PATCH_KEYS = ["executorStepCap", "toolFailThreshold", "maxReviewRounds"] as const;
+
+/** Global-only 0.2.0 leaves carried by a global scope patch. */
+const DECISION_BOOL_PATCH_KEYS = [
+  "quotaEnabled",
+  "decisionEnabled",
+  "decisionClassify",
+  "decisionReview",
+  "decisionGoal",
+] as const;
+const DECISION_STRING_PATCH_KEYS = ["decisionBackend", "decisionModel", "decisionReviewMode"] as const;
+const DECISION_NUMBER_PATCH_KEYS = ["decisionTimeoutMs", "decisionReviewThreshold", "decisionLogRetentionDays"] as const;
+
+/** Global-layer defaults for the 0.2.0 leaves (null-patch revert targets). */
+const DECISION_GLOBAL_DEFAULTS = {
+  quotaEnabled: false,
+  decisionEnabled: false,
+  decisionClassify: false,
+  decisionReview: false,
+  decisionGoal: false,
+  decisionBackend: "",
+  decisionModel: "",
+  decisionTimeoutMs: DECISION_TIMEOUT_MS.default,
+  decisionReviewMode: "hint",
+  decisionReviewThreshold: DECISION_REVIEW_THRESHOLD.default,
+  decisionLogRetentionDays: DECISION_LOG_RETENTION_DAYS.default,
+} as const;
 
 function mutableOverrideOf(override: WorkspaceOverride | undefined): MutableOverride {
   const out: MutableOverride = {};
@@ -361,6 +515,62 @@ function globalNumberWithPatch(base: number, patch: number | null | undefined, f
 }
 
 /**
+ * Apply a global patch to the 0.2.0 global-only leaves. Absent on the file
+ * (a 0.1.x document) behaves as the default, so a `null` patch lands on the
+ * default and an undefined patch keeps whatever the file carried.
+ */
+function globalDecisionLeavesWithPatch(
+  file: OrchestratorConfigFile,
+  patch: ConfigPatch,
+): Pick<
+  OrchestratorConfigFile,
+  | "quotaEnabled"
+  | "decisionEnabled"
+  | "decisionClassify"
+  | "decisionReview"
+  | "decisionGoal"
+  | "decisionBackend"
+  | "decisionModel"
+  | "decisionTimeoutMs"
+  | "decisionReviewMode"
+  | "decisionReviewThreshold"
+  | "decisionLogRetentionDays"
+> {
+  const out = {
+    quotaEnabled: file.quotaEnabled ?? DECISION_GLOBAL_DEFAULTS.quotaEnabled,
+    decisionEnabled: file.decisionEnabled ?? DECISION_GLOBAL_DEFAULTS.decisionEnabled,
+    decisionClassify: file.decisionClassify ?? DECISION_GLOBAL_DEFAULTS.decisionClassify,
+    decisionReview: file.decisionReview ?? DECISION_GLOBAL_DEFAULTS.decisionReview,
+    decisionGoal: file.decisionGoal ?? DECISION_GLOBAL_DEFAULTS.decisionGoal,
+    decisionBackend: file.decisionBackend ?? DECISION_GLOBAL_DEFAULTS.decisionBackend,
+    decisionModel: file.decisionModel ?? DECISION_GLOBAL_DEFAULTS.decisionModel,
+    decisionTimeoutMs: file.decisionTimeoutMs ?? DECISION_GLOBAL_DEFAULTS.decisionTimeoutMs,
+    decisionReviewMode: file.decisionReviewMode ?? DECISION_GLOBAL_DEFAULTS.decisionReviewMode,
+    decisionReviewThreshold: file.decisionReviewThreshold ?? DECISION_GLOBAL_DEFAULTS.decisionReviewThreshold,
+    decisionLogRetentionDays: file.decisionLogRetentionDays ?? DECISION_GLOBAL_DEFAULTS.decisionLogRetentionDays,
+  };
+  for (const key of DECISION_BOOL_PATCH_KEYS) {
+    const value = patch[key];
+    if (value === undefined) continue;
+    (out as Record<string, unknown>)[key] =
+      value === null ? DECISION_GLOBAL_DEFAULTS[key] : value;
+  }
+  for (const key of DECISION_STRING_PATCH_KEYS) {
+    const value = patch[key];
+    if (value === undefined) continue;
+    (out as Record<string, unknown>)[key] =
+      value === null ? DECISION_GLOBAL_DEFAULTS[key] : value;
+  }
+  for (const key of DECISION_NUMBER_PATCH_KEYS) {
+    const value = patch[key];
+    if (value === undefined) continue;
+    (out as Record<string, unknown>)[key] =
+      value === null ? DECISION_GLOBAL_DEFAULTS[key] : value;
+  }
+  return out;
+}
+
+/**
  * Apply a scope edit to a config file without mutating the input.
  *
  * Global edits may prune workspaces whose overrides have become redundant;
@@ -399,6 +609,10 @@ export function applyScopePatch(
         MAX_REVIEW_ROUNDS.default,
       ),
       workspaces,
+      combos: file.combos,
+      // 0.2.0 global-only leaves: null restores the built-in default,
+      // undefined keeps the file value, a concrete value wins.
+      ...globalDecisionLeavesWithPatch(file, patch),
     };
     for (const [key, override] of Object.entries(file.workspaces)) {
       const kept = pruneOverride(mutableOverrideOf(override), nextGlobal);

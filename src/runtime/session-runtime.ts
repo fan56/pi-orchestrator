@@ -24,6 +24,7 @@ import {
   summarizeToolCall,
 } from "../core/fold.ts";
 import type { FoldWorkspace, MutableOrchestratorState, ToolResultLike } from "../core/fold.ts";
+import type { DecisionSite } from "../core/decision/caller.ts";
 import { isPhaseSealEntry, isRoleEntry, parsePhaseSealEntryData, parseRoleEntryData } from "../core/schema.ts";
 import { resolveEffectiveConfig } from "../core/config-model.ts";
 import type { EffectiveConfig } from "../core/config-model.ts";
@@ -150,6 +151,26 @@ export class SessionRuntime {
   internalModelSwitch = false;
   previousModel: RouteConfig | null = null;
   lastVirtualCapacity: SessionCapacity | null = null;
+  /** Combo virtual-model ids currently registered (`orchestrator-<name>`). */
+  registeredComboIds: Set<string> = new Set<string>();
+  /**
+   * Decision-layer review hint fetched fire-and-forget at the executor→review
+   * boundary; consumed by the planner's review prompt on the next step and
+   * cleared after reading. Absent/undefined = no hint (fail-open).
+   */
+  decisionReviewHint: string | null = null;
+  /**
+   * Decision-layer classify notice for the current user turn; stored at
+   * `before_agent_start` and injected into the planner's first-pass prompt
+   * (step: prompts.ts) on the next render, then cleared.
+   */
+  decisionClassifyNotice: string | null = null;
+  /** Decision-layer goal hint for the current user turn; same lifecycle. */
+  decisionGoalHint: string | null = null;
+  /** Message ids already classified, so the host re-presenting a prompt never re-bills. */
+  classifiedMessageIds: Map<string, DecisionSite> = new Map<string, DecisionSite>();
+  /** Message ids already goal-checked (same dedup, goal site). */
+  goalAskedMessageIds: Set<string> = new Set<string>();
   toolsProbed = false;
   ownedTools: Set<string> = new Set<string>();
   extensionSourcePath: string | null;

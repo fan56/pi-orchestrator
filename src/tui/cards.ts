@@ -18,7 +18,8 @@
  *      `rebuild()` cannot show stale state while static cards still hit cache.
  */
 
-import type { Component } from "@earendil-works/pi-tui";
+import type { Component, MarkdownTheme } from "@earendil-works/pi-tui";
+import { Markdown } from "@earendil-works/pi-tui";
 import type {
   EntryRenderer,
   MessageRenderer,
@@ -121,6 +122,59 @@ function metricParts(
 }
 
 // ---------------------------------------------------------------------------
+// Sealed-card Markdown expansion (dsh-tui-pi 2.43.0 parity)
+// ---------------------------------------------------------------------------
+
+/**
+ * Terminal-neutral Markdown theme: structural emphasis only (bold headings,
+ * dimmed code) with no color dependencies on the host palette.
+ */
+const CARD_MARKDOWN_THEME: MarkdownTheme = {
+  heading: (text) => `\x1b[1m${text}\x1b[22m`,
+  link: (text) => text,
+  linkUrl: (text) => `\x1b[2m${text}\x1b[22m`,
+  code: (text) => `\x1b[2m${text}\x1b[22m`,
+  codeBlock: (text) => `\x1b[2m${text}\x1b[22m`,
+  codeBlockBorder: (text) => `\x1b[2m${text}\x1b[22m`,
+  quote: (text) => `\x1b[2m${text}\x1b[22m`,
+  quoteBorder: (text) => `\x1b[2m${text}\x1b[22m`,
+  hr: (text) => `\x1b[2m${text}\x1b[22m`,
+  listBullet: (text) => text,
+  bold: (text) => `\x1b[1m${text}\x1b[22m`,
+  italic: (text) => `\x1b[3m${text}\x1b[23m`,
+  strikethrough: (text) => `\x1b[9m${text}\x1b[29m`,
+  underline: (text) => `\x1b[4m${text}\x1b[24m`,
+};
+
+/**
+ * Bounded Markdown cache keyed by reply text. Expanding one reply per sealed
+ * card per frame is the only caller, so a small FIFO cap is generous; a
+ * cached entry also pins the card theme, and the plain-text theme swaps only
+ * between test and production themes.
+ */
+const markdownCache = new Map<string, Markdown>();
+const MARKDOWN_CACHE_CAP = 32;
+
+function markdownOf(text: string): Markdown {
+  const cached = markdownCache.get(text);
+  if (cached !== undefined) return cached;
+  const md = new Markdown(text, 0, 0, CARD_MARKDOWN_THEME);
+  if (markdownCache.size >= MARKDOWN_CACHE_CAP) {
+    const oldest = markdownCache.keys().next().value;
+    if (oldest !== undefined) markdownCache.delete(oldest);
+  }
+  markdownCache.set(text, md);
+  return md;
+}
+
+/** Visible-width of one markdown output line (SGR-aware, via displayWidth). */
+function mdLineOf(text: string, inner: number): string {
+  // The Markdown component wraps to its width itself; hard-clip defensively
+  // so a pathological table can never break the card's column budget.
+  return clipPlain(text, inner);
+}
+
+// ---------------------------------------------------------------------------
 // Pure renderers (exported for offline unit tests)
 // ---------------------------------------------------------------------------
 
@@ -218,9 +272,30 @@ export function renderPhaseCardLines(
     }
   }
 
-  for (const reply of snapshot.replies.slice(-MAX_REPLY_PREVIEWS)) {
+  // Reply rendering (2.43.0 parity): a SEALED card expands only its LAST
+  // reply as full Markdown so the conclusion is readable without a
+  // click-to-expand handler; earlier replies stay one-line previews. A
+  // Planner card closed by `done` drops its last reply entirely — the Final
+  // banner that follows carries the summary. An OPEN card keeps previews plus
+  // the streaming tail (reflowing Markdown per token would reparse per
+  // delta). Reply count/text are bounded at fold time.
+  const dropLast = card.closed && card.closedReason === "done" && card.role === "planner";
+  const replies = dropLast ? snapshot.replies.slice(0, -1) : snapshot.replies;
+  const expandLast = card.closed && !dropLast && replies.length > 0;
+  const previewReplies = expandLast ? replies.slice(0, -1) : replies;
+  const shown = previewReplies.slice(-MAX_REPLY_PREVIEWS);
+  for (const reply of shown) {
     const plain = `▸ Reply ${flattenMarkdown(reply.text)}`;
     lines.push(withBar(secondaryStyle(theme, clipPlain(plain, inner)), bar, theme));
+  }
+  if (expandLast) {
+    const last = replies[replies.length - 1];
+    if (last !== undefined) {
+      lines.push(withBar(secondaryStyle(theme, clipPlain("▸ Reply", inner)), bar, theme));
+      for (const mdLine of markdownOf(last.text).render(inner)) {
+        lines.push(withBar(textStyle(theme, mdLineOf(mdLine, inner)), bar, theme));
+      }
+    }
   }
   if (!card.closed && card.streamPreview !== undefined && card.streamPreview !== "") {
     const plain = `▸ Reply ${flattenMarkdown(card.streamPreview)}`;

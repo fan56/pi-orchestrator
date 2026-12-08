@@ -27,13 +27,16 @@ import {
 import type { ConfigPatch, RoutePatch } from "../core/config-model.ts";
 import { isEffortValue } from "../core/schema.ts";
 import {
+  DECISION_LOG_RETENTION_DAYS,
+  DECISION_REVIEW_THRESHOLD,
+  DECISION_TIMEOUT_MS,
   EFFORT_VALUES,
   EXECUTOR_STEP_CAP,
   MAX_REVIEW_ROUNDS,
   THINKING_LEVELS,
   TOOL_FAIL_THRESHOLD,
 } from "../core/types.ts";
-import type { OrchestratorConfigFile, RouteConfig } from "../core/types.ts";
+import type { ComboConfig, OrchestratorConfigFile, RouteConfig } from "../core/types.ts";
 import type {
   ConfigLoadResult,
   ConfigRevision,
@@ -83,6 +86,21 @@ export interface DraftValues {
   readonly executorStepCap: number;
   readonly toolFailThreshold: number;
   readonly maxReviewRounds: number;
+  /** Dock quota chip master switch (global-only). */
+  readonly quotaEnabled: boolean;
+  /** Decision layer master switch; off = zero outbound classify calls. */
+  readonly decisionEnabled: boolean;
+  readonly decisionClassify: boolean;
+  readonly decisionReview: boolean;
+  readonly decisionGoal: boolean;
+  /** '' = default backend (typesafe). */
+  readonly decisionBackend: string;
+  /** '' = the backend's own default model. */
+  readonly decisionModel: string;
+  readonly decisionTimeoutMs: number;
+  readonly decisionReviewMode: string;
+  readonly decisionReviewThreshold: number;
+  readonly decisionLogRetentionDays: number;
 }
 
 export interface DraftSources {
@@ -93,12 +111,25 @@ export interface DraftSources {
   readonly executorStepCap: ConfigFieldSource;
   readonly toolFailThreshold: ConfigFieldSource;
   readonly maxReviewRounds: ConfigFieldSource;
+  /** The 0.2.0 keys are global-layer only; source is always global/default. */
+  readonly quotaEnabled: ConfigFieldSource;
+  readonly decisionEnabled: ConfigFieldSource;
+  readonly decisionClassify: ConfigFieldSource;
+  readonly decisionReview: ConfigFieldSource;
+  readonly decisionGoal: ConfigFieldSource;
+  readonly decisionBackend: ConfigFieldSource;
+  readonly decisionModel: ConfigFieldSource;
+  readonly decisionTimeoutMs: ConfigFieldSource;
+  readonly decisionReviewMode: ConfigFieldSource;
+  readonly decisionReviewThreshold: ConfigFieldSource;
+  readonly decisionLogRetentionDays: ConfigFieldSource;
 }
 
 /**
  * An editable snapshot. `baseline` is the accepted snapshot at build time
  * (used to find minimal diffs); `inherited` is the global layer (the revert
  * target for a workspace leaf); `sources` annotates every leaf for display.
+ * `combos` is the global-layer named-combination map (global-only).
  */
 export interface ConfigDraft {
   readonly scope: ConfigDraftScope;
@@ -108,6 +139,18 @@ export interface ConfigDraft {
   readonly baseline: DraftValues;
   readonly inherited: DraftValues;
   readonly sources: DraftSources;
+  /** Named combos from the global layer, edited through the combos subpage. */
+  readonly combos: Readonly<Record<string, ComboConfig>>;
+}
+
+/** The global-layer combos dict (empty when the file carries none). */
+function combosOf(file: OrchestratorConfigFile): Record<string, ComboConfig> {
+  const out: Record<string, ComboConfig> = {};
+  if (file.combos === undefined) return out;
+  for (const [name, combo] of Object.entries(file.combos)) {
+    out[name] = { planner: { ...combo.planner }, executor: { ...combo.executor } };
+  }
+  return out;
 }
 
 const ROLES = ["planner", "executor"] as const;
@@ -123,6 +166,47 @@ const DEFAULT_VALUES: DraftValues = {
   executorStepCap: EXECUTOR_STEP_CAP.default,
   toolFailThreshold: TOOL_FAIL_THRESHOLD.default,
   maxReviewRounds: MAX_REVIEW_ROUNDS.default,
+  quotaEnabled: false,
+  decisionEnabled: false,
+  decisionClassify: false,
+  decisionReview: false,
+  decisionGoal: false,
+  decisionBackend: "",
+  decisionModel: "",
+  decisionTimeoutMs: DECISION_TIMEOUT_MS.default,
+  decisionReviewMode: "hint",
+  decisionReviewThreshold: DECISION_REVIEW_THRESHOLD.default,
+  decisionLogRetentionDays: DECISION_LOG_RETENTION_DAYS.default,
+};
+
+/** Cycle values for the two decision enum pickers. */
+const BACKEND_CHOICES = ["", "typesafe", "opencode-go"] as const;
+const MODEL_CHOICES = ["", "jev-latest", "jev-1.14", "gemini-decision-1"] as const;
+const REVIEW_MODE_CHOICES = ["hint", "gate"] as const;
+
+type DecisionBoolKey =
+  | "quotaEnabled"
+  | "decisionEnabled"
+  | "decisionClassify"
+  | "decisionReview"
+  | "decisionGoal";
+
+type DecisionEnumKey = "decisionBackend" | "decisionModel" | "decisionReviewMode";
+
+type DecisionNumberKey = "decisionTimeoutMs" | "decisionReviewThreshold" | "decisionLogRetentionDays";
+
+const DECISION_BOOL_KEYS: readonly DecisionBoolKey[] = [
+  "quotaEnabled",
+  "decisionEnabled",
+  "decisionClassify",
+  "decisionReview",
+  "decisionGoal",
+];
+
+const DECISION_NUMBER_BOUNDS: Readonly<Record<DecisionNumberKey, { readonly min: number; readonly max: number }>> = {
+  decisionTimeoutMs: { min: DECISION_TIMEOUT_MS.min, max: DECISION_TIMEOUT_MS.max },
+  decisionReviewThreshold: { min: DECISION_REVIEW_THRESHOLD.min, max: DECISION_REVIEW_THRESHOLD.max },
+  decisionLogRetentionDays: { min: DECISION_LOG_RETENTION_DAYS.min, max: DECISION_LOG_RETENTION_DAYS.max },
 };
 
 type MutableRouteSources = {
@@ -149,6 +233,17 @@ function valuesOf(config: {
   executorStepCap: number;
   toolFailThreshold: number;
   maxReviewRounds: number;
+  quotaEnabled: boolean;
+  decisionEnabled: boolean;
+  decisionClassify: boolean;
+  decisionReview: boolean;
+  decisionGoal: boolean;
+  decisionBackend: string;
+  decisionModel: string;
+  decisionTimeoutMs: number;
+  decisionReviewMode: string;
+  decisionReviewThreshold: number;
+  decisionLogRetentionDays: number;
 }): DraftValues {
   return {
     enabled: config.enabled,
@@ -158,12 +253,92 @@ function valuesOf(config: {
     executorStepCap: config.executorStepCap,
     toolFailThreshold: config.toolFailThreshold,
     maxReviewRounds: config.maxReviewRounds,
+    quotaEnabled: config.quotaEnabled,
+    decisionEnabled: config.decisionEnabled,
+    decisionClassify: config.decisionClassify,
+    decisionReview: config.decisionReview,
+    decisionGoal: config.decisionGoal,
+    decisionBackend: config.decisionBackend,
+    decisionModel: config.decisionModel,
+    decisionTimeoutMs: config.decisionTimeoutMs,
+    decisionReviewMode: config.decisionReviewMode,
+    decisionReviewThreshold: config.decisionReviewThreshold,
+    decisionLogRetentionDays: config.decisionLogRetentionDays,
+  };
+}
+
+/** Read the 0.2.0 global-layer leaves from a file into a values fragment. */
+function decisionValuesOf(file: OrchestratorConfigFile): Pick<
+  DraftValues,
+  | "quotaEnabled"
+  | "decisionEnabled"
+  | "decisionClassify"
+  | "decisionReview"
+  | "decisionGoal"
+  | "decisionBackend"
+  | "decisionModel"
+  | "decisionTimeoutMs"
+  | "decisionReviewMode"
+  | "decisionReviewThreshold"
+  | "decisionLogRetentionDays"
+> {
+  return {
+    quotaEnabled: file.quotaEnabled === true,
+    decisionEnabled: file.decisionEnabled === true,
+    decisionClassify: file.decisionClassify === true,
+    decisionReview: file.decisionReview === true,
+    decisionGoal: file.decisionGoal === true,
+    decisionBackend: file.decisionBackend ?? "",
+    decisionModel: file.decisionModel ?? "",
+    decisionTimeoutMs: file.decisionTimeoutMs ?? DECISION_TIMEOUT_MS.default,
+    decisionReviewMode: file.decisionReviewMode ?? "hint",
+    decisionReviewThreshold: file.decisionReviewThreshold ?? DECISION_REVIEW_THRESHOLD.default,
+    decisionLogRetentionDays: file.decisionLogRetentionDays ?? DECISION_LOG_RETENTION_DAYS.default,
   };
 }
 
 function sourceOf(globalValue: unknown, overrideValue: unknown, defaultValue: unknown): ConfigFieldSource {
   if (overrideValue !== undefined) return "workspace";
   return globalValue === defaultValue ? "default" : "global";
+}
+
+/** Sources of the 0.2.0 global-only leaves (never workspace-overridden). */
+function decisionSourcesOf(file: OrchestratorConfigFile): Pick<
+  DraftSources,
+  | "quotaEnabled"
+  | "decisionEnabled"
+  | "decisionClassify"
+  | "decisionReview"
+  | "decisionGoal"
+  | "decisionBackend"
+  | "decisionModel"
+  | "decisionTimeoutMs"
+  | "decisionReviewMode"
+  | "decisionReviewThreshold"
+  | "decisionLogRetentionDays"
+> {
+  const values = decisionValuesOf(file);
+  return {
+    quotaEnabled: sourceOf(values.quotaEnabled, undefined, DEFAULT_VALUES.quotaEnabled),
+    decisionEnabled: sourceOf(values.decisionEnabled, undefined, DEFAULT_VALUES.decisionEnabled),
+    decisionClassify: sourceOf(values.decisionClassify, undefined, DEFAULT_VALUES.decisionClassify),
+    decisionReview: sourceOf(values.decisionReview, undefined, DEFAULT_VALUES.decisionReview),
+    decisionGoal: sourceOf(values.decisionGoal, undefined, DEFAULT_VALUES.decisionGoal),
+    decisionBackend: sourceOf(values.decisionBackend, undefined, DEFAULT_VALUES.decisionBackend),
+    decisionModel: sourceOf(values.decisionModel, undefined, DEFAULT_VALUES.decisionModel),
+    decisionTimeoutMs: sourceOf(values.decisionTimeoutMs, undefined, DEFAULT_VALUES.decisionTimeoutMs),
+    decisionReviewMode: sourceOf(values.decisionReviewMode, undefined, DEFAULT_VALUES.decisionReviewMode),
+    decisionReviewThreshold: sourceOf(
+      values.decisionReviewThreshold,
+      undefined,
+      DEFAULT_VALUES.decisionReviewThreshold,
+    ),
+    decisionLogRetentionDays: sourceOf(
+      values.decisionLogRetentionDays,
+      undefined,
+      DEFAULT_VALUES.decisionLogRetentionDays,
+    ),
+  };
 }
 
 /** All leaves come from the global file; no workspace override is consulted. */
@@ -184,6 +359,7 @@ function globalSources(file: OrchestratorConfigFile): DraftSources {
     executorStepCap: sourceOf(file.executorStepCap, undefined, DEFAULT_VALUES.executorStepCap),
     toolFailThreshold: sourceOf(file.toolFailThreshold, undefined, DEFAULT_VALUES.toolFailThreshold),
     maxReviewRounds: sourceOf(file.maxReviewRounds, undefined, DEFAULT_VALUES.maxReviewRounds),
+    ...decisionSourcesOf(file),
   };
 }
 
@@ -233,6 +409,9 @@ function workspaceSources(
       override?.maxReviewRounds,
       DEFAULT_VALUES.maxReviewRounds,
     ),
+    // The 0.2.0 keys are global-only: workspace scope still shows the
+    // global layer's values/sources.
+    ...decisionSourcesOf(file),
   };
 }
 
@@ -247,9 +426,12 @@ export function buildConfigDraft(
   cwd: string,
 ): ConfigDraft {
   const workspaceKey = normalizeWorkspaceKey(cwd);
-  const inherited = valuesOf(file);
+  // `inherited` is the GLOBAL layer only (the revert target for a workspace
+  // leaf): resolving with an empty cwd skips every workspace override while
+  // still returning the full EffectiveConfig shape `valuesOf` accepts.
+  const inherited = valuesOf(resolveEffectiveConfig(file, ""));
   if (scope === "global") {
-    const values = valuesOf(file);
+    const values = inherited;
     return {
       scope,
       workspaceKey,
@@ -257,6 +439,7 @@ export function buildConfigDraft(
       baseline: values,
       inherited,
       sources: globalSources(file),
+      combos: combosOf(file),
     };
   }
   const values = valuesOf(resolveEffectiveConfig(file, cwd));
@@ -267,6 +450,7 @@ export function buildConfigDraft(
     baseline: values,
     inherited,
     sources: workspaceSources(file, cwd),
+    combos: combosOf(file),
   };
 }
 
@@ -327,6 +511,67 @@ export function validateDraft(draft: ConfigDraft, scope: ConfigDraftScope): stri
   pushRangeError(errors, prefix, "executorStepCap", draft.values.executorStepCap, EXECUTOR_STEP_CAP);
   pushRangeError(errors, prefix, "toolFailThreshold", draft.values.toolFailThreshold, TOOL_FAIL_THRESHOLD);
   pushRangeError(errors, prefix, "maxReviewRounds", draft.values.maxReviewRounds, MAX_REVIEW_ROUNDS);
+
+  // Decision-layer numerics: timeout and retention are integers; the gate
+  // threshold is a 0–1 decimal (checked separately — pushRangeError only
+  // handles integers).
+  pushRangeError(
+    errors,
+    prefix,
+    "decisionTimeoutMs",
+    draft.values.decisionTimeoutMs,
+    { min: DECISION_TIMEOUT_MS.min, max: DECISION_TIMEOUT_MS.max },
+  );
+  pushRangeError(
+    errors,
+    prefix,
+    "decisionLogRetentionDays",
+    draft.values.decisionLogRetentionDays,
+    { min: DECISION_LOG_RETENTION_DAYS.min, max: DECISION_LOG_RETENTION_DAYS.max },
+  );
+  const threshold = draft.values.decisionReviewThreshold;
+  if (
+    !Number.isFinite(threshold) ||
+    threshold < DECISION_REVIEW_THRESHOLD.min ||
+    threshold > DECISION_REVIEW_THRESHOLD.max
+  ) {
+    errors.push(
+      `${prefix}: decisionReviewThreshold must be a number between ${DECISION_REVIEW_THRESHOLD.min} and ${DECISION_REVIEW_THRESHOLD.max}.`,
+    );
+  }
+
+  // Combos (global-only): both routes complete, no virtual self-reference,
+  // and the two routes differ. Names were validated at input time; this is
+  // the save-time backstop.
+  for (const [name, combo] of Object.entries(draft.combos)) {
+    if (name === "orchestrator" || !/^[A-Za-z0-9][A-Za-z0-9-]{0,31}$/.test(name)) {
+      errors.push(`combos.${name}: name must be 1-32 letters, digits or hyphens; "orchestrator" is reserved.`);
+      continue;
+    }
+    for (const role of ROLES) {
+      const route = combo[role];
+      if (route.provider === VIRTUAL_PROVIDER) {
+        errors.push(`combos.${name}.${role}: the virtual '${VIRTUAL_PROVIDER}' provider cannot be used as a route.`);
+      } else if (route.provider === "") {
+        errors.push(`combos.${name}.${role}: provider is required.`);
+      }
+      if (route.model === "") {
+        errors.push(`combos.${name}.${role}: model is required.`);
+      }
+      if (!isEffortValue(route.effort)) {
+        errors.push(`combos.${name}.${role}: effort must be empty or one of the seven thinking levels.`);
+      }
+    }
+    if (
+      combo.planner.provider !== "" &&
+      combo.planner.model !== "" &&
+      combo.executor.provider !== "" &&
+      combo.executor.model !== "" &&
+      sameRouteConfig(combo.planner, combo.executor)
+    ) {
+      errors.push(`combos.${name}: Planner and Executor must use different provider/model/effort routes.`);
+    }
+  }
   return errors;
 }
 
@@ -338,7 +583,33 @@ interface MutablePatch {
   executorStepCap?: number | null;
   toolFailThreshold?: number | null;
   maxReviewRounds?: number | null;
+  quotaEnabled?: boolean | null;
+  decisionEnabled?: boolean | null;
+  decisionClassify?: boolean | null;
+  decisionReview?: boolean | null;
+  decisionGoal?: boolean | null;
+  decisionBackend?: string | null;
+  decisionModel?: string | null;
+  decisionTimeoutMs?: number | null;
+  decisionReviewMode?: string | null;
+  decisionReviewThreshold?: number | null;
+  decisionLogRetentionDays?: number | null;
 }
+
+/** The 0.2.0 global-only leaves, keyed for the minimal-diff loop. */
+const DECISION_DIFF_KEYS = [
+  "quotaEnabled",
+  "decisionEnabled",
+  "decisionClassify",
+  "decisionReview",
+  "decisionGoal",
+  "decisionBackend",
+  "decisionModel",
+  "decisionTimeoutMs",
+  "decisionReviewMode",
+  "decisionReviewThreshold",
+  "decisionLogRetentionDays",
+] as const;
 
 /**
  * Minimal diff from `draft.baseline` to `draft.values`. Unchanged leaves are
@@ -373,6 +644,12 @@ export function draftToPatch(draft: ConfigDraft, scope: ConfigDraftScope): Confi
     if (value !== baseline[field]) {
       patch[field] = value === clearTarget[field] ? null : value;
     }
+  }
+  for (const field of DECISION_DIFF_KEYS) {
+    const value = values[field];
+    if (value === baseline[field]) continue;
+    // Global-only: the revert target is always the built-in default.
+    patch[field] = value === DEFAULT_VALUES[field] ? null : (value as never);
   }
   return patch;
 }
@@ -474,12 +751,62 @@ const ROW_LABELS: readonly string[] = [
   "Max Review Rounds",
   "Enabled",
   "Workspace Overrides",
+  "Combinations",
+  "Quota Chip",
+  "Decision Layer",
+  "→ Classify",
+  "→ Review",
+  "→ Goal",
+  "Decision Backend",
+  "Decision Model",
+  "Timeout ms",
+  "Review Mode",
+  "Gate Threshold",
+  "Log Retention d",
 ];
+
+/** Row indexes of the 0.2.0 rows (ROW_LABELS offsets). */
+const ROW_COMBOS = 8;
+const ROW_QUOTA = 9;
+const ROW_DECISION = 10;
+const ROW_CLASSIFY = 11;
+const ROW_REVIEW_SITE = 12;
+const ROW_GOAL = 13;
+const ROW_BACKEND = 14;
+const ROW_DECISION_MODEL = 15;
+const ROW_TIMEOUT = 16;
+const ROW_REVIEW_MODE = 17;
+const ROW_THRESHOLD = 18;
+const ROW_RETENTION = 19;
+
+/** The three numeric decision rows with their bounds (left/right keys). */
+const DECISION_NUMBER_ROWS: Readonly<Record<number, { readonly key: "decisionTimeoutMs" | "decisionReviewThreshold" | "decisionLogRetentionDays"; readonly min: number; readonly max: number; readonly step: number }>> = {
+  [ROW_TIMEOUT]: { key: "decisionTimeoutMs", min: DECISION_TIMEOUT_MS.min, max: DECISION_TIMEOUT_MS.max, step: 250 },
+  [ROW_THRESHOLD]: { key: "decisionReviewThreshold", min: DECISION_REVIEW_THRESHOLD.min, max: DECISION_REVIEW_THRESHOLD.max, step: 0.05 },
+  [ROW_RETENTION]: { key: "decisionLogRetentionDays", min: DECISION_LOG_RETENTION_DAYS.min, max: DECISION_LOG_RETENTION_DAYS.max, step: 1 },
+};
+
+/** Boolean rows toggled with space/enter. */
+const DECISION_TOGGLE_ROWS: Readonly<Record<number, "quotaEnabled" | "decisionEnabled" | "decisionClassify" | "decisionReview" | "decisionGoal">> = {
+  [ROW_QUOTA]: "quotaEnabled",
+  [ROW_DECISION]: "decisionEnabled",
+  [ROW_CLASSIFY]: "decisionClassify",
+  [ROW_REVIEW_SITE]: "decisionReview",
+  [ROW_GOAL]: "decisionGoal",
+};
+
+/** Enum rows cycled with enter (and left/right). */
+const DECISION_ENUM_ROWS: Readonly<Record<number, { readonly key: "decisionBackend" | "decisionModel" | "decisionReviewMode"; readonly choices: readonly string[] }>> = {
+  [ROW_BACKEND]: { key: "decisionBackend", choices: BACKEND_CHOICES },
+  [ROW_DECISION_MODEL]: { key: "decisionModel", choices: MODEL_CHOICES },
+  [ROW_REVIEW_MODE]: { key: "decisionReviewMode", choices: REVIEW_MODE_CHOICES },
+};
 
 const NUMERIC_BOUNDS: Readonly<Record<number, { readonly min: number; readonly max: number; readonly step: number }>> = {
   3: { min: EXECUTOR_STEP_CAP.min, max: EXECUTOR_STEP_CAP.max, step: 1 },
   4: { min: TOOL_FAIL_THRESHOLD.min, max: TOOL_FAIL_THRESHOLD.max, step: 1 },
   5: { min: MAX_REVIEW_ROUNDS.min, max: MAX_REVIEW_ROUNDS.max, step: 1 },
+  ...DECISION_NUMBER_ROWS,
 };
 
 function finiteWidth(width: number): number {
@@ -526,7 +853,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-type OverlayMode = "list" | "model" | "effort";
+type OverlayMode = "list" | "model" | "effort" | "combos" | "combo-name";
 type StatusKind = "info" | "error" | "warning" | "success";
 
 interface Status {
@@ -562,6 +889,14 @@ function createConfigComponent(
   let modelCursor = 0;
   let editingRole: Role = "planner";
   let effortCursor = 0;
+  /** Combos subpage: selected row in the combos list (names + actions). */
+  let comboCursor = 0;
+  /** Combos subpage: which combo is being edited ('' = none selected). */
+  let editingCombo: string = "";
+  /** Combo route being edited inside a named combo (planner|executor). */
+  let editingComboRole: Role = "planner";
+  /** Combo-name input mode buffer ('' = not in name input). */
+  let comboNameBuffer: string | undefined;
   /** Model pending an Effort decision; the live route stays untouched until commit. */
   let pendingChoice: { readonly provider: string; readonly model: string } | undefined;
   let confirmDiscardEsc = false;
@@ -587,9 +922,18 @@ function createConfigComponent(
   const cursorPath = (): string =>
     `${mode}:${cursor}:${editingRole}:${modelCursor}:${effortCursor}:${modelQuery}`;
 
-  const currentRoute = (): DraftRoute => draft.values[editingRole];
+  const currentRoute = (): DraftRoute => {
+    if (editingCombo !== "" && draft.combos[editingCombo] !== undefined) {
+      return draft.combos[editingCombo]![editingComboRole];
+    }
+    return draft.values[editingRole];
+  };
 
   const replaceRoute = (route: DraftRoute): void => {
+    if (editingCombo !== "" && draft.combos[editingCombo] !== undefined) {
+      setComboRoute(editingCombo, editingComboRole, route);
+      return;
+    }
     const values = draft.values;
     draft = {
       ...draft,
@@ -606,8 +950,45 @@ function createConfigComponent(
     if (bounds === undefined) return;
     const clamped = clamp(next, bounds.min, bounds.max);
     const field = (["executorStepCap", "toolFailThreshold", "maxReviewRounds"] as const)[index - 3];
-    if (field === undefined || clamped === draft.values[field]) return;
-    draft = { ...draft, values: { ...draft.values, [field]: clamped } };
+    if (field !== undefined) {
+      if (clamped === draft.values[field]) return;
+      draft = { ...draft, values: { ...draft.values, [field]: clamped } };
+    } else {
+      const decisionRow = DECISION_NUMBER_ROWS[index];
+      if (decisionRow === undefined) return;
+      // Keep the threshold on a clean 0.05 grid (2 decimals).
+      const rounded = decisionRow.step < 1
+        ? Math.round(clamped * 100) / 100
+        : Math.round(clamped);
+      if (rounded === draft.values[decisionRow.key]) return;
+      draft = { ...draft, values: { ...draft.values, [decisionRow.key]: rounded } };
+    }
+    status = undefined;
+    confirmDiscardEsc = false;
+    bump();
+  };
+
+  const toggleDecision = (key: "quotaEnabled" | "decisionEnabled" | "decisionClassify" | "decisionReview" | "decisionGoal"): void => {
+    if (draft.scope !== "global") {
+      setStatus("Decision and quota settings are Global-only. Press Tab to switch scope.", "warning");
+      return;
+    }
+    draft = { ...draft, values: { ...draft.values, [key]: !draft.values[key] } };
+    status = undefined;
+    confirmDiscardEsc = false;
+    bump();
+  };
+
+  const cycleDecisionEnum = (key: "decisionBackend" | "decisionModel" | "decisionReviewMode", choices: readonly string[], direction: 1 | -1): void => {
+    if (draft.scope !== "global") {
+      setStatus("Decision and quota settings are Global-only. Press Tab to switch scope.", "warning");
+      return;
+    }
+    const current = draft.values[key];
+    const index = choices.indexOf(current);
+    const next = choices[(index < 0 ? 0 : index + direction + choices.length) % choices.length];
+    if (next === current) return;
+    draft = { ...draft, values: { ...draft.values, [key]: next } };
     status = undefined;
     confirmDiscardEsc = false;
     bump();
@@ -648,6 +1029,16 @@ function createConfigComponent(
   };
 
   const backToList = (): void => {
+    // A picker opened from the combos subpage returns there (editingCombo
+    // stays set); only a plain list-initiated picker lands on the list.
+    if (editingCombo !== "" && draft.combos[editingCombo] !== undefined) {
+      mode = "combos";
+      modelQuery = "";
+      modelCursor = 0;
+      pendingChoice = undefined;
+      bump();
+      return;
+    }
     mode = "list";
     modelQuery = "";
     modelCursor = 0;
@@ -696,6 +1087,204 @@ function createConfigComponent(
     backToList();
   };
 
+  // -- combos subpage -------------------------------------------------------
+
+  const comboNames = (): string[] => Object.keys(draft.combos).sort((a, b) => a.localeCompare(b));
+
+  /** Combos-list rows: names, then New / Delete actions. */
+  const comboRowCount = (): number => comboNames().length + 2;
+
+  const setComboRoute = (name: string, role: Role, route: DraftRoute): void => {
+    const combo = draft.combos[name];
+    if (combo === undefined) return;
+    draft = {
+      ...draft,
+      combos: {
+        ...draft.combos,
+        [name]: { ...combo, [role]: route },
+      },
+    };
+    status = undefined;
+    confirmDiscardEsc = false;
+    bump();
+  };
+
+  const addCombo = (name: string): void => {
+    if (draft.combos[name] !== undefined) {
+      setStatus(`Combination "${name}" already exists.`, "warning");
+      return;
+    }
+    draft = {
+      ...draft,
+      combos: {
+        ...draft.combos,
+        [name]: {
+          planner: { provider: "", model: "", effort: "" },
+          executor: { provider: "", model: "", effort: "" },
+        },
+      },
+    };
+    editingCombo = name;
+    status = { text: `Combination "${name}" added. Configure both routes, then save.`, kind: "success" };
+    bump();
+  };
+
+  const deleteCombo = (name: string): void => {
+    if (draft.combos[name] === undefined) return;
+    const nextCombos = { ...draft.combos };
+    delete nextCombos[name];
+    draft = { ...draft, combos: nextCombos };
+    if (editingCombo === name) editingCombo = "";
+    comboCursor = clamp(comboCursor, 0, comboRowCount() - 1);
+    setStatus(`Combination "${name}" removed (unsaved).`, "success");
+    bump();
+  };
+
+  const COMBO_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,31}$/;
+
+  const handleCombosKey = (data: string): void => {
+    if (matchesKey(data, Key.escape) || matchesKey(data, Key.esc)) {
+      if (editingCombo !== "") {
+        editingCombo = "";
+        bump();
+        return;
+      }
+      backToList();
+      return;
+    }
+    if (matchesKey(data, Key.up)) {
+      comboCursor = clamp(comboCursor - 1, 0, comboRowCount() - 1);
+      bump();
+      return;
+    }
+    if (matchesKey(data, Key.down)) {
+      comboCursor = clamp(comboCursor + 1, 0, comboRowCount() - 1);
+      bump();
+      return;
+    }
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      const names = comboNames();
+      if (comboCursor < names.length) {
+        // Enter a combo: pick the role to edit first (planner row selected).
+        editingCombo = names[comboCursor] ?? "";
+        editingComboRole = "planner";
+        bump();
+        return;
+      }
+      if (comboCursor === names.length) {
+        // New combination: open the name input.
+        comboNameBuffer = "";
+        mode = "combo-name";
+        bump();
+        return;
+      }
+      // Delete selected (last row): deletes the highlighted combo when one
+      // is selected, otherwise a no-op hint.
+      const target = names[names.length - 1];
+      if (target !== undefined) deleteCombo(target);
+      return;
+    }
+    if (editingCombo !== "") {
+      if (matchesKey(data, Key.tab)) {
+        editingComboRole = editingComboRole === "planner" ? "executor" : "planner";
+        bump();
+        return;
+      }
+      if (matchesKey(data, "m")) {
+        openModelPicker(editingComboRole);
+        return;
+      }
+    }
+    if (matchesKey(data, "s")) {
+      save();
+    }
+  };
+
+  const handleComboNameKey = (data: string): void => {
+    if (matchesKey(data, Key.escape) || matchesKey(data, Key.esc)) {
+      comboNameBuffer = undefined;
+      mode = "combos";
+      bump();
+      return;
+    }
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      const name = (comboNameBuffer ?? "").trim();
+      if (name === "orchestrator") {
+        setStatus('"orchestrator" is reserved for the default combination.', "error");
+        bump();
+        return;
+      }
+      if (!COMBO_NAME_PATTERN.test(name)) {
+        setStatus("Name must be 1-32 letters, digits or hyphens.", "error");
+        bump();
+        return;
+      }
+      addCombo(name);
+      comboNameBuffer = undefined;
+      mode = "combos";
+      bump();
+      return;
+    }
+    if (matchesKey(data, Key.backspace)) {
+      comboNameBuffer = (comboNameBuffer ?? "").slice(0, -1);
+      bump();
+      return;
+    }
+    const text = printableKey(data);
+    if (text !== undefined && (comboNameBuffer ?? "").length < 32) {
+      comboNameBuffer = `${comboNameBuffer ?? ""}${text}`;
+      bump();
+    }
+  };
+
+  const renderCombosLines = (width: number): string[] => {
+    const w = finiteWidth(width);
+    const lines: string[] = [];
+    const row = (text: string, style: SemanticStyle): string =>
+      clipAndColor(` ${text}`, w, clipped => style(theme, clipped));
+    const names = comboNames();
+    lines.push(row("Combinations — named planner/executor route pairs", titleStyle));
+    lines.push(row("Enter: select   New: add   Del row: delete last   Esc: back", dimStyle));
+    lines.push(row("─".repeat(Math.max(0, w - 2)), separatorStyle));
+    if (editingCombo === "") {
+      names.forEach((name, index) => {
+        const combo = draft.combos[name];
+        const selected = index === comboCursor;
+        const summary = combo === undefined
+          ? ""
+          : `${formatRoute(combo.planner)} → ${formatRoute(combo.executor)}`;
+        lines.push(row(`${selected ? ">" : " "} ${name}  ${summary}`, selected ? selectedStyle : textStyle));
+      });
+      lines.push(row(`${comboCursor === names.length ? ">" : " "} New combination…`, comboCursor === names.length ? selectedStyle : textStyle));
+      lines.push(row(`${comboCursor === names.length + 1 ? ">" : " "} Delete last listed`, comboCursor === names.length + 1 ? warningStyle : dimStyle));
+    } else {
+      const combo = draft.combos[editingCombo];
+      if (combo !== undefined) {
+        lines.push(row(`Editing "${editingCombo}" — Tab switch role, M pick model`, secondaryStyle));
+        for (const role of ROLES) {
+          const selected = editingComboRole === role;
+          lines.push(row(`${selected ? ">" : " "} ${role}: ${formatRoute(combo[role])}`, selected ? selectedStyle : textStyle));
+        }
+      }
+    }
+    lines.push(row("─".repeat(Math.max(0, w - 2)), separatorStyle));
+    lines.push(row(isDraftDirty(draft) ? "Unsaved changes. 's' save   Esc: back." : "No unsaved changes.", dimStyle));
+    return lines;
+  };
+
+  const renderComboNameLines = (width: number): string[] => {
+    const w = finiteWidth(width);
+    const lines: string[] = [];
+    const row = (text: string, style: SemanticStyle): string =>
+      clipAndColor(` ${text}`, w, clipped => style(theme, clipped));
+    lines.push(row("New combination name", titleStyle));
+    lines.push(row("Letters, digits, hyphens (1-32); 'orchestrator' is reserved.", dimStyle));
+    lines.push(row("─".repeat(Math.max(0, w - 2)), separatorStyle));
+    lines.push(row(`> ${comboNameBuffer ?? ""}_`, selectedStyle));
+    lines.push(row("Enter: create   Esc: cancel", dimStyle));
+    return lines;
+  };
+
   const reloadDraft = (): void => {
     const loaded = store.load();
     baseFile = loaded.config;
@@ -734,6 +1323,19 @@ function createConfigComponent(
     let next: OrchestratorConfigFile;
     try {
       next = applyScopePatch(baseFile, draft.scope, draft.workspaceKey, patch);
+      // Combos bypass the leaf-patch model: the draft carries the whole
+      // global combos dict, and an empty dict is omitted to keep 0.1.x-style
+      // minimal files.
+      const combosChanged = JSON.stringify(draft.combos) !== JSON.stringify(combosOf(baseFile));
+      if (combosChanged && draft.scope === "global") {
+        if (Object.keys(draft.combos).length === 0) {
+          const copy = { ...next };
+          delete (copy as Record<string, unknown>).combos;
+          next = copy;
+        } else {
+          next = { ...next, combos: draft.combos };
+        }
+      }
     } catch (error: unknown) {
       saving = false;
       setStatus(`Save failed: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -791,18 +1393,48 @@ function createConfigComponent(
       return;
     }
     if (matchesKey(data, Key.left) || matchesKey(data, Key.hyphen)) {
-      const field = NUMBER_KEYS[cursor - 3];
-      if (field !== undefined) setNumber(cursor, draft.values[field] - 1);
+      const numberField = NUMBER_KEYS[cursor - 3];
+      if (numberField !== undefined && cursor >= 3 && cursor <= 5) {
+        setNumber(cursor, draft.values[numberField] - 1);
+        return;
+      }
+      const decisionNumber = DECISION_NUMBER_ROWS[cursor];
+      if (decisionNumber !== undefined) {
+        setNumber(cursor, draft.values[decisionNumber.key] - decisionNumber.step);
+        return;
+      }
+      const decisionEnum = DECISION_ENUM_ROWS[cursor];
+      if (decisionEnum !== undefined) {
+        cycleDecisionEnum(decisionEnum.key, decisionEnum.choices, -1);
+        return;
+      }
       return;
     }
     if (matchesKey(data, Key.right) || matchesKey(data, Key.plus)) {
-      const field = NUMBER_KEYS[cursor - 3];
-      if (field !== undefined) setNumber(cursor, draft.values[field] + 1);
+      const numberField = NUMBER_KEYS[cursor - 3];
+      if (numberField !== undefined && cursor >= 3 && cursor <= 5) {
+        setNumber(cursor, draft.values[numberField] + 1);
+        return;
+      }
+      const decisionNumber = DECISION_NUMBER_ROWS[cursor];
+      if (decisionNumber !== undefined) {
+        setNumber(cursor, draft.values[decisionNumber.key] + decisionNumber.step);
+        return;
+      }
+      const decisionEnum = DECISION_ENUM_ROWS[cursor];
+      if (decisionEnum !== undefined) {
+        cycleDecisionEnum(decisionEnum.key, decisionEnum.choices, 1);
+        return;
+      }
       return;
     }
     if (matchesKey(data, Key.space)) {
       if (cursor === 6) toggleEnabled();
       else if (cursor === 7) toggleWorkspaceScoped();
+      else {
+        const decisionToggle = DECISION_TOGGLE_ROWS[cursor];
+        if (decisionToggle !== undefined) toggleDecision(decisionToggle);
+      }
       return;
     }
     if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
@@ -811,6 +1443,23 @@ function createConfigComponent(
       else if (cursor === 2) openModelPicker("executor");
       else if (cursor === 6) toggleEnabled();
       else if (cursor === 7) toggleWorkspaceScoped();
+      else if (cursor === ROW_COMBOS) {
+        if (draft.scope !== "global") {
+          setStatus("Combinations are Global-only. Press Tab to switch scope.", "warning");
+          return;
+        }
+        mode = "combos";
+        comboCursor = 0;
+        status = undefined;
+        confirmDiscardEsc = false;
+      } else {
+        const decisionToggle = DECISION_TOGGLE_ROWS[cursor];
+        if (decisionToggle !== undefined) toggleDecision(decisionToggle);
+        else {
+          const decisionEnum = DECISION_ENUM_ROWS[cursor];
+          if (decisionEnum !== undefined) cycleDecisionEnum(decisionEnum.key, decisionEnum.choices, 1);
+        }
+      }
       return;
     }
     if (matchesKey(data, "s")) {
@@ -918,6 +1567,18 @@ function createConfigComponent(
         case 5: return `${values.maxReviewRounds}  (${MAX_REVIEW_ROUNDS.min}-${MAX_REVIEW_ROUNDS.max})`;
         case 6: return values.enabled ? "On" : "Off";
         case 7: return values.workspaceScoped ? "On" : "Off";
+        case ROW_COMBOS: return `${Object.keys(draft.combos).length} configured — Enter to edit`;
+        case ROW_QUOTA: return values.quotaEnabled ? "On" : "Off";
+        case ROW_DECISION: return values.decisionEnabled ? "On" : "Off";
+        case ROW_CLASSIFY: return values.decisionClassify ? "On" : "Off";
+        case ROW_REVIEW_SITE: return values.decisionReview ? "On" : "Off";
+        case ROW_GOAL: return values.decisionGoal ? "On" : "Off";
+        case ROW_BACKEND: return values.decisionBackend === "" ? "(default: typesafe)" : values.decisionBackend;
+        case ROW_DECISION_MODEL: return values.decisionModel === "" ? "(backend default)" : values.decisionModel;
+        case ROW_TIMEOUT: return `${values.decisionTimeoutMs}  (${DECISION_TIMEOUT_MS.min}-${DECISION_TIMEOUT_MS.max})`;
+        case ROW_REVIEW_MODE: return values.decisionReviewMode === "gate" ? "gate (auto-accept)" : "hint (advisory)";
+        case ROW_THRESHOLD: return values.decisionReviewThreshold.toFixed(2);
+        case ROW_RETENTION: return `${values.decisionLogRetentionDays}  (${DECISION_LOG_RETENTION_DAYS.min}-${DECISION_LOG_RETENTION_DAYS.max})`;
         default: return "";
       }
     };
@@ -930,6 +1591,17 @@ function createConfigComponent(
         case 5: return sources.maxReviewRounds;
         case 6: return sources.enabled;
         case 7: return sources.workspaceScoped;
+        case ROW_QUOTA: return sources.quotaEnabled;
+        case ROW_DECISION: return sources.decisionEnabled;
+        case ROW_CLASSIFY: return sources.decisionClassify;
+        case ROW_REVIEW_SITE: return sources.decisionReview;
+        case ROW_GOAL: return sources.decisionGoal;
+        case ROW_BACKEND: return sources.decisionBackend;
+        case ROW_DECISION_MODEL: return sources.decisionModel;
+        case ROW_TIMEOUT: return sources.decisionTimeoutMs;
+        case ROW_REVIEW_MODE: return sources.decisionReviewMode;
+        case ROW_THRESHOLD: return sources.decisionReviewThreshold;
+        case ROW_RETENTION: return sources.decisionLogRetentionDays;
         default: return "";
       }
     };
@@ -1034,14 +1706,18 @@ function createConfigComponent(
     focused: false,
     render: (width: number): string[] => {
       const w = finiteWidth(width);
-      const key = `${w}|${viewRevision}|${cursorPath()}|${mode}`;
+      const key = `${w}|${viewRevision}|${cursorPath()}|${mode}|${editingCombo}|${comboNameBuffer ?? ""}`;
       if (cacheKey === key) return cachedLines;
       const lines =
         mode === "model"
           ? renderModelLines(w)
           : mode === "effort"
             ? renderEffortLines(w)
-            : renderListLines(w);
+            : mode === "combos"
+              ? renderCombosLines(w)
+              : mode === "combo-name"
+                ? renderComboNameLines(w)
+                : renderListLines(w);
       cacheKey = key;
       cachedLines = lines;
       return lines;
@@ -1050,6 +1726,8 @@ function createConfigComponent(
       if (saving) return;
       if (mode === "model") handleModelKey(data);
       else if (mode === "effort") handleEffortKey(data);
+      else if (mode === "combos") handleCombosKey(data);
+      else if (mode === "combo-name") handleComboNameKey(data);
       else handleListKey(data);
     },
     invalidate: (): void => {

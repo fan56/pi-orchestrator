@@ -65,7 +65,7 @@ function file(patch: Partial<OrchestratorConfigFile> = {}): OrchestratorConfigFi
     executor: { provider: "openai", model: "gpt-5", effort: "low" },
     executorStepCap: 30,
     toolFailThreshold: 2,
-    maxReviewRounds: 2,
+    maxReviewRounds: 10,
     workspaces: {},
     ...patch,
   };
@@ -135,7 +135,7 @@ describe("buildConfigDraft - field provenance", () => {
     assert.equal(draft.values.planner.effort, "low");
     assert.equal(draft.values.planner.provider, "anthropic");
     assert.equal(draft.values.executorStepCap, 50);
-    assert.equal(draft.values.maxReviewRounds, 2);
+    assert.equal(draft.values.maxReviewRounds, 10);
   });
 
   test("workspace draft normalizes a trailing separator in cwd", () => {
@@ -229,7 +229,7 @@ describe("validateDraft - error paths", () => {
     const cases: readonly [keyof DraftValues, number, number][] = [
       ["executorStepCap", 5, 500],
       ["toolFailThreshold", 1, 20],
-      ["maxReviewRounds", 1, 10],
+      ["maxReviewRounds", 1, 20],
     ];
     for (const [field, min, max] of cases) {
       const below = validateDraft(withNumber(buildConfigDraft(file(), "global", CWD), field, min - 1), "global");

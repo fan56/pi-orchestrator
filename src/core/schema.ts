@@ -10,6 +10,11 @@
 import {
   CLOSED_CARD_REPLY_PREVIEW_CAP,
   CLOSED_CARD_REPLY_PREVIEW_MAX_CHARS,
+  DECISION_BACKEND_IDS,
+  DECISION_LOG_RETENTION_DAYS,
+  DECISION_MODEL_IDS,
+  DECISION_REVIEW_THRESHOLD,
+  DECISION_TIMEOUT_MS,
   EFFORT_VALUES,
   ENTRY_PHASE_SEAL,
   ENTRY_ROLE,
@@ -27,8 +32,11 @@ import {
   TOOL_FAIL_THRESHOLD,
 } from "./types.ts";
 import type {
+  ComboConfig,
   CustomEntryLike,
   CustomMessageEntryLike,
+  DecisionModelId,
+  DecisionReviewMode,
   EffortValue,
   OrchestratorConfigFile,
   OrchestratorNoticeDetails,
@@ -484,6 +492,84 @@ export function isNoticeEntry(
 
 export const DEFAULT_ROUTE_CONFIG: RouteConfig = { provider: "", model: "", effort: "" };
 
+/** Combo names are bare identifiers: letters, digits, hyphen; 1–32 chars. */
+const COMBO_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,31}$/;
+
+/** Legal `decisionReviewMode` values (dsh parity). */
+const DECISION_REVIEW_MODES = ["hint", "gate"] as const;
+
+/** The decision boolean switches, defaulted false when absent/illegal. */
+const DECISION_SWITCH_KEYS = [
+  "decisionEnabled",
+  "decisionClassify",
+  "decisionReview",
+  "decisionGoal",
+] as const;
+
+export function asComboConfig(value: unknown): ComboConfig | null {
+  if (!isRecord(value)) return null;
+  const planner = asRouteConfig(read(value, "planner"));
+  const executor = asRouteConfig(read(value, "executor"));
+  if (planner === null || executor === null) return null;
+  return { planner, executor };
+}
+
+/**
+ * Parse the whole `combos` dict. The reserved name `orchestrator` is rejected
+ * wholesale (the whole dict becomes an error) so a typo can never shadow the
+ * default virtual model.
+ */
+export function asCombosDict(value: unknown): Record<string, ComboConfig> | null {
+  if (!isRecord(value)) return null;
+  const out: Record<string, ComboConfig> = {};
+  for (const name of Object.keys(value)) {
+    // `orchestrator` is the default virtual model id and always reserved
+    // (mirrors `VIRTUAL_MODEL_ID` in config-model.ts without importing it).
+    if (name === "orchestrator") return null;
+    if (!COMBO_NAME_PATTERN.test(name)) return null;
+    const combo = asComboConfig(read(value, name));
+    if (combo === null) return null;
+    out[name] = combo;
+  }
+  return out;
+}
+
+function decisionSwitchesOf(
+  value: Record<string, unknown>,
+): Pick<OrchestratorConfigFile, "decisionEnabled" | "decisionClassify" | "decisionReview" | "decisionGoal"> {
+  const switches = {} as Pick<
+    OrchestratorConfigFile,
+    "decisionEnabled" | "decisionClassify" | "decisionReview" | "decisionGoal"
+  >;
+  for (const key of DECISION_SWITCH_KEYS) {
+    const raw = read(value, key);
+    (switches as Record<string, boolean | undefined>)[key] = raw === undefined ? false : raw === true;
+  }
+  return switches;
+}
+
+function decisionModelOf(value: Record<string, unknown>): DecisionModelId {
+  const raw = read(value, "decisionModel");
+  if (typeof raw !== "string") return "";
+  return (DECISION_MODEL_IDS as readonly string[]).includes(raw) ? (raw as DecisionModelId) : "";
+}
+
+function isDecisionBackendId(value: unknown): boolean {
+  return typeof value === "string" && (DECISION_BACKEND_IDS as readonly string[]).includes(value);
+}
+
+function isDecisionReviewMode(value: unknown): value is DecisionReviewMode {
+  return typeof value === "string" && (DECISION_REVIEW_MODES as readonly string[]).includes(value);
+}
+
+/** Numeric boundary check used by the strict parsers above. */
+export function isWithinNumberBoundary(
+  value: unknown,
+  boundary: { readonly min: number; readonly max: number },
+): boolean {
+  return isInRange(value, boundary.min, boundary.max);
+}
+
 export const DEFAULT_ORCHESTRATOR_CONFIG: OrchestratorConfigFile = {
   version: 1,
   enabled: true,
@@ -494,6 +580,18 @@ export const DEFAULT_ORCHESTRATOR_CONFIG: OrchestratorConfigFile = {
   toolFailThreshold: TOOL_FAIL_THRESHOLD.default,
   maxReviewRounds: MAX_REVIEW_ROUNDS.default,
   workspaces: {},
+  combos: {},
+  quotaEnabled: false,
+  decisionEnabled: false,
+  decisionClassify: false,
+  decisionReview: false,
+  decisionGoal: false,
+  decisionBackend: "",
+  decisionModel: "",
+  decisionTimeoutMs: DECISION_TIMEOUT_MS.default,
+  decisionReviewMode: "hint",
+  decisionReviewThreshold: DECISION_REVIEW_THRESHOLD.default,
+  decisionLogRetentionDays: DECISION_LOG_RETENTION_DAYS.default,
 };
 
 /** Mutable counterpart of `Partial<RouteConfig>` (its fields are readonly). */
@@ -601,6 +699,63 @@ export function parseOrchestratorConfigFile(value: unknown): OrchestratorConfigF
       if (override === null) return null;
       workspaces[key] = override;
     }
+    // New 0.2.0 fields: absent on 0.1.x files (defaults apply), present-but-
+    // illegal rejects the whole file (strict guard contract).
+    let combos: Record<string, ComboConfig> = {};
+    const combosRaw = read(value, "combos");
+    if (combosRaw !== undefined) {
+      const parsed = asCombosDict(combosRaw);
+      if (parsed === null) return null;
+      combos = parsed;
+    }
+    let quotaEnabled = false;
+    const quotaRaw = read(value, "quotaEnabled");
+    if (quotaRaw !== undefined) {
+      if (typeof quotaRaw !== "boolean") return null;
+      quotaEnabled = quotaRaw;
+    }
+    for (const key of DECISION_SWITCH_KEYS) {
+      const raw = read(value, key);
+      if (raw !== undefined && typeof raw !== "boolean") return null;
+    }
+    const decisionBackendRaw = read(value, "decisionBackend");
+    if (decisionBackendRaw !== undefined && !isDecisionBackendId(decisionBackendRaw)) return null;
+    const decisionModelRaw = read(value, "decisionModel");
+    if (
+      decisionModelRaw !== undefined &&
+      !(typeof decisionModelRaw === "string" && (DECISION_MODEL_IDS as readonly string[]).includes(decisionModelRaw))
+    ) {
+      return null;
+    }
+    const decisionTimeoutMs = read(value, "decisionTimeoutMs");
+    if (
+      decisionTimeoutMs !== undefined &&
+      !isInRange(decisionTimeoutMs, DECISION_TIMEOUT_MS.min, DECISION_TIMEOUT_MS.max)
+    ) {
+      return null;
+    }
+    const decisionReviewModeRaw = read(value, "decisionReviewMode");
+    if (decisionReviewModeRaw !== undefined && !isDecisionReviewMode(decisionReviewModeRaw)) return null;
+    const decisionReviewThreshold = read(value, "decisionReviewThreshold");
+    if (
+      decisionReviewThreshold !== undefined &&
+      !(
+        typeof decisionReviewThreshold === "number" &&
+        Number.isFinite(decisionReviewThreshold) &&
+        decisionReviewThreshold >= DECISION_REVIEW_THRESHOLD.min &&
+        decisionReviewThreshold <= DECISION_REVIEW_THRESHOLD.max
+      )
+    ) {
+      return null;
+    }
+    const decisionLogRetentionDays = read(value, "decisionLogRetentionDays");
+    if (
+      decisionLogRetentionDays !== undefined &&
+      !isInRange(decisionLogRetentionDays, DECISION_LOG_RETENTION_DAYS.min, DECISION_LOG_RETENTION_DAYS.max)
+    ) {
+      return null;
+    }
+    const switches = decisionSwitchesOf(value);
     return {
       version: 1,
       enabled,
@@ -611,6 +766,23 @@ export function parseOrchestratorConfigFile(value: unknown): OrchestratorConfigF
       toolFailThreshold,
       maxReviewRounds,
       workspaces,
+      combos,
+      quotaEnabled,
+      ...switches,
+      decisionBackend: decisionBackendRaw === undefined ? "" : (decisionBackendRaw as OrchestratorConfigFile["decisionBackend"]),
+      decisionModel: decisionModelOf(value),
+      decisionTimeoutMs:
+        decisionTimeoutMs === undefined ? DECISION_TIMEOUT_MS.default : (decisionTimeoutMs as number),
+      decisionReviewMode:
+        decisionReviewModeRaw === undefined ? "hint" : (decisionReviewModeRaw as DecisionReviewMode),
+      decisionReviewThreshold:
+        decisionReviewThreshold === undefined
+          ? DECISION_REVIEW_THRESHOLD.default
+          : (decisionReviewThreshold as number),
+      decisionLogRetentionDays:
+        decisionLogRetentionDays === undefined
+          ? DECISION_LOG_RETENTION_DAYS.default
+          : (decisionLogRetentionDays as number),
     };
   } catch {
     return null;
@@ -639,6 +811,15 @@ export function normalizeOrchestratorConfigFile(value: unknown): OrchestratorCon
       if (override !== null) workspaces[key] = override;
     }
   }
+  const combos = asCombosDict(read(value, "combos"));
+  const quotaRaw = read(value, "quotaEnabled");
+  const decisionTimeoutMsRaw = read(value, "decisionTimeoutMs");
+  const decisionReviewThresholdRaw = read(value, "decisionReviewThreshold");
+  const retentionRaw = read(value, "decisionLogRetentionDays");
+  const decisionBackendRaw = read(value, "decisionBackend");
+  const decisionModelRaw = read(value, "decisionModel");
+  const decisionReviewModeRaw = read(value, "decisionReviewMode");
+  const switches = decisionSwitchesOf(value);
   return {
     version: 1,
     enabled: typeof enabledRaw === "boolean" ? enabledRaw : DEFAULT_ORCHESTRATOR_CONFIG.enabled,
@@ -666,6 +847,33 @@ export function normalizeOrchestratorConfigFile(value: unknown): OrchestratorCon
       ? maxReviewRoundsRaw
       : MAX_REVIEW_ROUNDS.default,
     workspaces,
+    combos: combos ?? {},
+    quotaEnabled: quotaRaw === true,
+    ...switches,
+    decisionBackend: isDecisionBackendId(decisionBackendRaw)
+      ? (decisionBackendRaw as OrchestratorConfigFile["decisionBackend"])
+      : "",
+    decisionModel: decisionModelOf(value),
+    decisionTimeoutMs: isInRange(decisionTimeoutMsRaw, DECISION_TIMEOUT_MS.min, DECISION_TIMEOUT_MS.max)
+      ? decisionTimeoutMsRaw
+      : DECISION_TIMEOUT_MS.default,
+    decisionReviewMode: isDecisionReviewMode(decisionReviewModeRaw)
+      ? (decisionReviewModeRaw as DecisionReviewMode)
+      : "hint",
+    decisionReviewThreshold:
+      typeof decisionReviewThresholdRaw === "number" &&
+      Number.isFinite(decisionReviewThresholdRaw) &&
+      decisionReviewThresholdRaw >= DECISION_REVIEW_THRESHOLD.min &&
+      decisionReviewThresholdRaw <= DECISION_REVIEW_THRESHOLD.max
+        ? decisionReviewThresholdRaw
+        : DECISION_REVIEW_THRESHOLD.default,
+    decisionLogRetentionDays: isInRange(
+      retentionRaw,
+      DECISION_LOG_RETENTION_DAYS.min,
+      DECISION_LOG_RETENTION_DAYS.max,
+    )
+      ? retentionRaw
+      : DECISION_LOG_RETENTION_DAYS.default,
   };
 }
 
@@ -688,12 +896,4 @@ export function isConfigRoutingValid(config: OrchestratorConfigFile): boolean {
     planner.model === executor.model &&
     planner.effort === executor.effort
   );
-}
-
-/** Numeric boundary check used by the strict parsers above. */
-export function isWithinNumberBoundary(
-  value: unknown,
-  boundary: { readonly min: number; readonly max: number },
-): boolean {
-  return isInRange(value, boundary.min, boundary.max);
 }

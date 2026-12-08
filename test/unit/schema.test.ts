@@ -141,7 +141,7 @@ test("constants match the architecture contract", () => {
   assert.equal(CLOSED_CARD_REPLY_PREVIEW_CAP, 1);
   assert.deepEqual(EXECUTOR_STEP_CAP, { min: 5, max: 500, default: 30 });
   assert.deepEqual(TOOL_FAIL_THRESHOLD, { min: 1, max: 20, default: 2 });
-  assert.deepEqual(MAX_REVIEW_ROUNDS, { min: 1, max: 10, default: 2 });
+  assert.deepEqual(MAX_REVIEW_ROUNDS, { min: 1, max: 20, default: 10 });
 });
 
 test("entry custom types, roles, reasons and thinking levels have exact cardinality", () => {
@@ -499,7 +499,12 @@ test("parseOrchestratorConfigFile enforces structure and numeric ranges", () => 
   const parsed = parseOrchestratorConfigFile(validConfig());
   assert.ok(parsed);
   assert.equal(isOrchestratorConfigFile(parsed), true);
-  assert.deepEqual(parsed, validConfig());
+  // The strict parser fills the 0.2.0 defaults for absent new keys.
+  assert.deepEqual(parsed, {
+    ...DEFAULT_ORCHESTRATOR_CONFIG,
+    ...validConfig(),
+    combos: {},
+  });
 
   const illegal: unknown[] = [
     null,
@@ -514,7 +519,7 @@ test("parseOrchestratorConfigFile enforces structure and numeric ranges", () => 
     withFields(validConfig(), { toolFailThreshold: 0 }),
     withFields(validConfig(), { toolFailThreshold: 21 }),
     withFields(validConfig(), { maxReviewRounds: 0 }),
-    withFields(validConfig(), { maxReviewRounds: 11 }),
+    withFields(validConfig(), { maxReviewRounds: 21 }),
     withFields(validConfig(), { workspaces: { "/repo": { executorStepCap: 999 } } }),
     withFields(validConfig(), { workspaces: [] }),
   ];
@@ -537,7 +542,7 @@ test("normalizeOrchestratorConfigFile falls back field by field", () => {
     executor: { provider: "p2", model: "m2", effort: "bad" },
     executorStepCap: 999,
     toolFailThreshold: 0,
-    maxReviewRounds: 11,
+    maxReviewRounds: 21,
     workspaces: {
       "/good": { executorStepCap: 40 },
       "/bad": { executorStepCap: 9999 },

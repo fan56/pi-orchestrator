@@ -23,6 +23,8 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 
 import { MAX_REVIEW_ROUNDS } from "../core/types.ts";
 import type { OrchestratorState, PhaseTodoItem } from "../core/types.ts";
+import { formatQuota, quotaLevel, quotaResetIn } from "../core/quota.ts";
+import type { QuotaWindow } from "../core/quota.ts";
 import type { SessionRuntime } from "../runtime/session-runtime.ts";
 import { clipPlain, displayWidth } from "./text.ts";
 import {
@@ -105,6 +107,14 @@ export interface DockLineParams {
   /** Injectable for unit tests; defaults to the ANSI-free identity theme. */
   readonly theme?: TuiStyleTheme;
   readonly maxReviewRounds?: number;
+  /**
+   * Quota chip windows (from `QuotaService`). Absent/empty = no chip; the
+   * chip renders beside the routed model on full/compact tiers only and is
+   * colored by `quotaLevel` (err <10, warn 10–20, ok above).
+   */
+  readonly quotaWindows?: readonly QuotaWindow[];
+  /** Injected clock for the reset tooltip (`quotaResetIn`); defaults to now. */
+  readonly now?: number;
 }
 
 /**
@@ -211,6 +221,18 @@ export function buildDockLine(params: DockLineParams): string | null {
   if (tier === "full" || tier === "compact") {
     const effortLabel = effort === "" ? "default" : effort;
     right.push({ text: `${modelText} · ⚡ ${effortLabel}`, style: secondaryStyle });
+    // Quota chip (0.2.0): only when windows exist (config off = the service
+    // answers empty and the chip vanishes). Text `5h 70% | W 9%`, colored by
+    // the worst remaining window; a reset tooltip is folded into the text
+    // budget when both fit.
+    const windows = params.quotaWindows ?? [];
+    if (windows.length > 0) {
+      const level = quotaLevel(windows);
+      const levelStyle: SemanticStyle = level === "err" ? errorStyle : level === "warn" ? warningStyle : executorStyle;
+      const reset = quotaResetIn(windows, params.now ?? Date.now());
+      const quotaBody = reset === "" ? formatQuota(windows) : `${formatQuota(windows)} · ${reset}`;
+      right.push({ text: clipPlain(`◈ ${quotaBody}`, 30), style: levelStyle });
+    }
   } else if (model !== "") {
     right.push({ text: modelText, style: dimStyle });
   }
@@ -248,6 +270,8 @@ export interface OrchestratorDockOptions {
   readonly getTheme: () => TuiStyleTheme;
   /** P2-4: effective `maxReviewRounds` for the current workspace (when mounted). */
   readonly getMaxReviewRounds?: () => number | undefined;
+  /** Quota chip windows; absent = no chip. Read per frame (never cached here). */
+  readonly getQuotaWindows?: () => readonly QuotaWindow[] | undefined;
 }
 
 /** The `aboveEditor` widget component; stateless per frame except the spinner. */
@@ -256,6 +280,7 @@ export class OrchestratorDock implements Component {
   private readonly getRunning: () => boolean;
   private readonly getTheme: () => TuiStyleTheme;
   private readonly getMaxReviewRounds?: () => number | undefined;
+  private readonly getQuotaWindows?: () => readonly QuotaWindow[] | undefined;
   private spinnerFrame = 0;
 
   constructor(options: OrchestratorDockOptions) {
@@ -263,6 +288,7 @@ export class OrchestratorDock implements Component {
     this.getRunning = options.getRunning;
     this.getTheme = options.getTheme;
     this.getMaxReviewRounds = options.getMaxReviewRounds;
+    this.getQuotaWindows = options.getQuotaWindows;
   }
 
   /** Stateless per frame: state and theme are read through the getters. */
@@ -279,6 +305,7 @@ export class OrchestratorDock implements Component {
       theme: this.getTheme(),
       // P2-4: display the effective configured cap instead of the hardcoded 2.
       maxReviewRounds: this.getMaxReviewRounds?.(),
+      quotaWindows: this.getQuotaWindows?.(),
     });
     return line === null ? [] : [line];
   }
@@ -341,9 +368,14 @@ export type DockMountContext = Pick<ExtensionContext, "ui" | "cwd">;
 /**
  * Mount the single-line dock above the editor. The factory captures the stable
  * `tui` proxy into the runtime, and `dispose()` clears the timer and detaches
- * it. No other `ctx.ui` slot is written.
+ * it. No other `ctx.ui` slot is written. `getQuotaWindows` (optional) reads
+ * the QuotaService snapshot per frame; when omitted the chip never renders.
  */
-export function ensureDockMounted(ctx: DockMountContext, runtime: SessionRuntime): void {
+export function ensureDockMounted(
+  ctx: DockMountContext,
+  runtime: SessionRuntime,
+  getQuotaWindows?: () => readonly QuotaWindow[] | undefined,
+): void {
   // P2-4: resolve the effective config lazily per frame so config edits are
   // reflected without remounting the widget.
   const cwd = ctx.cwd ?? "";
@@ -356,6 +388,7 @@ export function ensureDockMounted(ctx: DockMountContext, runtime: SessionRuntime
         getRunning: () => runtime.isRunning,
         getTheme: () => theme,
         getMaxReviewRounds: () => runtime.getEffectiveConfig(cwd).maxReviewRounds,
+        ...(getQuotaWindows !== undefined ? { getQuotaWindows: () => getQuotaWindows() } : {}),
       });
       const view = runtime as SpinnerRuntimeView;
       view.dockSpinnerTick = () => {

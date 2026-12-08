@@ -368,9 +368,9 @@ describe("dock.ts - status and review badges", () => {
       running: false,
     });
     const full = plain(buildDockLine({ state, width: 140, theme })!);
-    assert.ok(full.includes("↺ Review 1/2"), full);
+    assert.ok(full.includes("↺ Review 1/10"), full);
     const micro = plain(buildDockLine({ state, width: 20, theme })!);
-    assert.ok(micro.includes("↺ 1/2"), micro);
+    assert.ok(micro.includes("↺ 1/10"), micro);
   });
 
   test("P2-4: the review badge uses the injected maxReviewRounds instead of 2", () => {

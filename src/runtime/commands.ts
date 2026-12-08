@@ -20,12 +20,14 @@ import type {
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { RouteConfig, RoleEntryData } from "../core/types.ts";
 import { ENTRY_ROLE } from "../core/types.ts";
-import { validateEffectiveConfig } from "../core/config-model.ts";
+import { validateEffectiveConfig, VIRTUAL_MODEL_ID, VIRTUAL_PROVIDER } from "../core/config-model.ts";
+import type { DecisionStats } from "../core/decision/caller.ts";
 import type { SessionRuntime } from "./session-runtime.ts";
 import {
   switchToPhysicalFallback,
   switchToVirtualModel,
   validateActivationPreconditions,
+  validateComboActivationPreconditions,
 } from "./virtual-model.ts";
 
 // ---------------------------------------------------------------------------
@@ -39,6 +41,8 @@ export interface OrchestratorCommandCallbacks {
   readonly openConfig: (ctx: ExtensionContext) => void | Promise<void>;
   /** Re-register the virtual model when its computed capacity changed. */
   readonly syncVirtualModelCapacity: (ctx: ExtensionContext) => void | Promise<void>;
+  /** Decision-layer counters for the status line; undefined = layer absent. */
+  readonly getDecisionStats?: () => DecisionStats | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -90,10 +94,16 @@ function notifyConfigWarning(runtime: SessionRuntime, ctx: ExtensionContext): vo
   if (warning !== null) ctx.ui.notify(warning, "warning");
 }
 
-function parseSubcommand(args: string): Subcommand | null {
-  const normalized = args.trim().toLowerCase();
-  if (normalized === "") return "status";
-  return SUBCOMMANDS.find((candidate) => candidate === normalized) ?? null;
+function parseSubcommand(args: string): { readonly subcommand: Subcommand; readonly comboName: string } | null {
+  const trimmed = args.trim();
+  if (trimmed === "") return { subcommand: "status", comboName: "" };
+  const parts = trimmed.split(/\s+/);
+  const head = (parts[0] ?? "").toLowerCase();
+  const subcommand = SUBCOMMANDS.find((candidate) => candidate === head);
+  if (subcommand === undefined) return null;
+  // Only `on` takes an optional combo name; other subcommands ignore extras.
+  const comboName = subcommand === "on" ? (parts[1] ?? "").toLowerCase() : "";
+  return { subcommand, comboName };
 }
 
 function getArgumentCompletions(argumentPrefix: string): AutocompleteItem[] {
@@ -109,7 +119,19 @@ function getArgumentCompletions(argumentPrefix: string): AutocompleteItem[] {
 // Status rendering
 // ---------------------------------------------------------------------------
 
-function statusText(pi: ExtensionAPI, runtime: SessionRuntime, ctx: ExtensionContext): string {
+function decisionStatusLine(stats: DecisionStats | undefined): string {
+  if (
+    stats === undefined ||
+    (stats.calls === 0 && stats.failures === 0 && stats.skipped === 0)
+  ) {
+    return "decision: off";
+  }
+  const ok = Math.max(0, stats.calls - stats.failures);
+  const sites = stats.bySite;
+  return `decision: ${stats.calls} calls (${ok} ok, ${stats.failures} failed, ${stats.skipped} skipped) · classify ${sites.classify} / review ${sites.review} / goal ${sites.goal}`;
+}
+
+function statusText(pi: ExtensionAPI, runtime: SessionRuntime, ctx: ExtensionContext, stats?: DecisionStats): string {
   const state = runtime.getState();
   const config = runtime.getEffectiveConfig(ctx.cwd);
   const validation = validateEffectiveConfig(config);
@@ -122,10 +144,15 @@ function statusText(pi: ExtensionAPI, runtime: SessionRuntime, ctx: ExtensionCon
   }
   lines.push(`Planner route: ${routeLabel(config.planner)}`);
   lines.push(`Executor route: ${routeLabel(config.executor)}`);
+  const comboNames = Object.keys(config.combos);
+  if (comboNames.length > 0) {
+    lines.push(`Combinations: ${comboNames.sort((a, b) => a.localeCompare(b)).join(", ")}`);
+  }
   lines.push(`Review round: ${state.reviewRound}`);
   lines.push(
     `Steps: executor ${state.executorSteps}, turn ${state.turnSteps}, session ${state.sessionSteps}`,
   );
+  lines.push(decisionStatusLine(stats));
   lines.push(
     validation.valid
       ? "Config warnings: none"
@@ -152,11 +179,12 @@ export function registerOrchestratorCommands(
     description: COMMAND_DESCRIPTION,
     getArgumentCompletions,
     handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-      const subcommand = parseSubcommand(args);
-      if (subcommand === null) {
+      const parsed = parseSubcommand(args);
+      if (parsed === null) {
         ctx.ui.notify(`Unknown /orchestrator argument "${args.trim()}". Use: ${COMMAND_DESCRIPTION}.`, "warning");
         return;
       }
+      const subcommand = parsed.subcommand;
 
       if (subcommand === "view") {
         // P2-6: inspector / config overlays are terminal-only components.
@@ -179,14 +207,21 @@ export function registerOrchestratorCommands(
       }
       if (subcommand === "status") {
         notifyConfigWarning(runtime, ctx);
-        ctx.ui.notify(statusText(pi, runtime, ctx), "info");
+        ctx.ui.notify(statusText(pi, runtime, ctx, callbacks.getDecisionStats?.()), "info");
         return;
       }
 
       if (subcommand === "on") {
         runtime.pendingOff = false;
         notifyConfigWarning(runtime, ctx);
-        const validation = validateActivationPreconditions(pi, runtime, ctx);
+        // Named combination: `/orchestrator on <name>` routes through the
+        // `orchestrator-<name>` virtual model; an unknown name reports the
+        // usable names instead of activating.
+        const comboName = parsed.comboName;
+        const validation =
+          comboName === ""
+            ? validateActivationPreconditions(pi, runtime, ctx)
+            : validateComboActivationPreconditions(pi, runtime, ctx, comboName);
         if (!validation.ok) {
           ctx.ui.notify(validation.error ?? "Orchestrator activation failed.", "warning");
           return;
@@ -199,6 +234,7 @@ export function registerOrchestratorCommands(
 
         await callbacks.syncVirtualModelCapacity(ctx);
         const previousRole = runtime.getState().role;
+        const selection = validation.config.planner;
         const entry: RoleEntryData = {
           v: 1,
           role: "planner",
@@ -208,16 +244,19 @@ export function registerOrchestratorCommands(
           reviewRound: 0,
           prev: previousRole,
           selection: {
-            provider: validation.config.planner.provider,
-            model: validation.config.planner.model,
-            ...(validation.config.planner.effort === ""
-              ? {}
-              : { effort: validation.config.planner.effort }),
+            provider: selection.provider,
+            model: selection.model,
+            ...(selection.effort === "" ? {} : { effort: selection.effort }),
           },
         };
         // P1-2: the model switch is the commit point. Never leave an active
         // role entry behind when `setModel` refuses the virtual model.
-        const switched = await switchToVirtualModel(pi, runtime, ctx);
+        const switched = await switchToVirtualModel(
+          pi,
+          runtime,
+          ctx,
+          comboName === "" ? VIRTUAL_MODEL_ID : `orchestrator-${comboName}`,
+        );
         if (!switched) return;
         pi.appendEntry(ENTRY_ROLE, entry);
         runtime.applyCommittedEntry(ctx.sessionManager.getBranch().at(-1));
