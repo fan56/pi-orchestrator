@@ -729,3 +729,66 @@ describe("config overlay - P1-13 / P1-9 / P2-1 / P2-6 regressions", () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// ADR-0005 — muteIntermediateText Global toggle row
+// ---------------------------------------------------------------------------
+
+describe("config overlay - muteIntermediateText toggle row", () => {
+  test("draft provenance: absent = default On, explicit false = global", () => {
+    const on = buildConfigDraft(file(), "global", CWD);
+    assert.equal(on.values.muteIntermediateText, true);
+    assert.equal(on.sources.muteIntermediateText, "default");
+
+    const off = buildConfigDraft(file({ muteIntermediateText: false }), "global", CWD);
+    assert.equal(off.values.muteIntermediateText, false);
+    assert.equal(off.sources.muteIntermediateText, "global");
+  });
+
+  test("renders Mute Intermediates, toggles Off, saves false, then reverts to default true", () => {
+    const saved: OrchestratorConfigFile[] = [];
+    const store: ConfigOverlayStore = {
+      load: () => ({ config: file(), revision: null }),
+      save: (next) => {
+        saved.push(next);
+        return { ok: true, revision: { mtimeMs: 1, size: 1 } };
+      },
+    };
+    const mounted = mount(store, MODELS, CWD, plainStyleTheme(), 36);
+    for (let index = 0; index < 10; index += 1) mounted.key("down");
+    assert.match(
+      plainLines(mounted.lines(100)).join("\n"),
+      /Mute Intermediates\s+On/,
+      "the Mute row sits at index 10 and is On by default",
+    );
+
+    mounted.key("space");
+    const dirty = plainLines(mounted.lines(100)).join("\n");
+    assert.ok(dirty.includes("[unsaved]"));
+    assert.match(dirty, /Mute Intermediates\s+Off/);
+    mounted.chars("s");
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0]?.muteIntermediateText, false, "Off persists false to the global file");
+    assert.ok(mounted.lines(100).join("\n").includes("Saved"));
+
+    // Revert to On: the default value emits null and the store receives a
+    // normalized file with muteIntermediateText back to true.
+    mounted.key("space");
+    mounted.chars("s");
+    assert.equal(saved.length, 2);
+    assert.equal(saved[1]?.muteIntermediateText, true, "On restores the built-in default true");
+  });
+
+  test("Workspace scope cannot toggle the Global-only Mute row", () => {
+    const store = fakeStore();
+    const mounted = mount(store, MODELS, CWD, plainStyleTheme(), 36);
+    mounted.key("tab"); // Workspace scope resets the cursor to row 0.
+    for (let index = 0; index < 10; index += 1) mounted.key("down");
+    assert.match(plainLines(mounted.lines(100)).join("\n"), /Mute Intermediates\s+On/);
+    mounted.key("space");
+    assert.ok(
+      plainLines(mounted.lines(100)).join("\n").includes("Global-only"),
+      "the Mute switch is read-only in the Workspace scope",
+    );
+  });
+});

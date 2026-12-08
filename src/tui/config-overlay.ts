@@ -88,6 +88,8 @@ export interface DraftValues {
   readonly maxReviewRounds: number;
   /** Dock quota chip master switch (global-only). */
   readonly quotaEnabled: boolean;
+  /** ADR-0005: mute native assistant bodies while orchestration is active (global-only). */
+  readonly muteIntermediateText: boolean;
   /** Decision layer master switch; off = zero outbound classify calls. */
   readonly decisionEnabled: boolean;
   readonly decisionClassify: boolean;
@@ -113,6 +115,7 @@ export interface DraftSources {
   readonly maxReviewRounds: ConfigFieldSource;
   /** The 0.2.0 keys are global-layer only; source is always global/default. */
   readonly quotaEnabled: ConfigFieldSource;
+  readonly muteIntermediateText: ConfigFieldSource;
   readonly decisionEnabled: ConfigFieldSource;
   readonly decisionClassify: ConfigFieldSource;
   readonly decisionReview: ConfigFieldSource;
@@ -167,6 +170,7 @@ const DEFAULT_VALUES: DraftValues = {
   toolFailThreshold: TOOL_FAIL_THRESHOLD.default,
   maxReviewRounds: MAX_REVIEW_ROUNDS.default,
   quotaEnabled: false,
+  muteIntermediateText: true,
   decisionEnabled: false,
   decisionClassify: false,
   decisionReview: false,
@@ -186,6 +190,7 @@ const REVIEW_MODE_CHOICES = ["hint", "gate"] as const;
 
 type DecisionBoolKey =
   | "quotaEnabled"
+  | "muteIntermediateText"
   | "decisionEnabled"
   | "decisionClassify"
   | "decisionReview"
@@ -197,6 +202,7 @@ type DecisionNumberKey = "decisionTimeoutMs" | "decisionReviewThreshold" | "deci
 
 const DECISION_BOOL_KEYS: readonly DecisionBoolKey[] = [
   "quotaEnabled",
+  "muteIntermediateText",
   "decisionEnabled",
   "decisionClassify",
   "decisionReview",
@@ -234,6 +240,7 @@ function valuesOf(config: {
   toolFailThreshold: number;
   maxReviewRounds: number;
   quotaEnabled: boolean;
+  muteIntermediateText: boolean;
   decisionEnabled: boolean;
   decisionClassify: boolean;
   decisionReview: boolean;
@@ -254,6 +261,7 @@ function valuesOf(config: {
     toolFailThreshold: config.toolFailThreshold,
     maxReviewRounds: config.maxReviewRounds,
     quotaEnabled: config.quotaEnabled,
+    muteIntermediateText: config.muteIntermediateText,
     decisionEnabled: config.decisionEnabled,
     decisionClassify: config.decisionClassify,
     decisionReview: config.decisionReview,
@@ -271,6 +279,7 @@ function valuesOf(config: {
 function decisionValuesOf(file: OrchestratorConfigFile): Pick<
   DraftValues,
   | "quotaEnabled"
+  | "muteIntermediateText"
   | "decisionEnabled"
   | "decisionClassify"
   | "decisionReview"
@@ -284,6 +293,7 @@ function decisionValuesOf(file: OrchestratorConfigFile): Pick<
 > {
   return {
     quotaEnabled: file.quotaEnabled === true,
+    muteIntermediateText: file.muteIntermediateText !== false,
     decisionEnabled: file.decisionEnabled === true,
     decisionClassify: file.decisionClassify === true,
     decisionReview: file.decisionReview === true,
@@ -306,6 +316,7 @@ function sourceOf(globalValue: unknown, overrideValue: unknown, defaultValue: un
 function decisionSourcesOf(file: OrchestratorConfigFile): Pick<
   DraftSources,
   | "quotaEnabled"
+  | "muteIntermediateText"
   | "decisionEnabled"
   | "decisionClassify"
   | "decisionReview"
@@ -320,6 +331,11 @@ function decisionSourcesOf(file: OrchestratorConfigFile): Pick<
   const values = decisionValuesOf(file);
   return {
     quotaEnabled: sourceOf(values.quotaEnabled, undefined, DEFAULT_VALUES.quotaEnabled),
+    muteIntermediateText: sourceOf(
+      values.muteIntermediateText,
+      undefined,
+      DEFAULT_VALUES.muteIntermediateText,
+    ),
     decisionEnabled: sourceOf(values.decisionEnabled, undefined, DEFAULT_VALUES.decisionEnabled),
     decisionClassify: sourceOf(values.decisionClassify, undefined, DEFAULT_VALUES.decisionClassify),
     decisionReview: sourceOf(values.decisionReview, undefined, DEFAULT_VALUES.decisionReview),
@@ -584,6 +600,7 @@ interface MutablePatch {
   toolFailThreshold?: number | null;
   maxReviewRounds?: number | null;
   quotaEnabled?: boolean | null;
+  muteIntermediateText?: boolean | null;
   decisionEnabled?: boolean | null;
   decisionClassify?: boolean | null;
   decisionReview?: boolean | null;
@@ -599,6 +616,7 @@ interface MutablePatch {
 /** The 0.2.0 global-only leaves, keyed for the minimal-diff loop. */
 const DECISION_DIFF_KEYS = [
   "quotaEnabled",
+  "muteIntermediateText",
   "decisionEnabled",
   "decisionClassify",
   "decisionReview",
@@ -753,6 +771,7 @@ const ROW_LABELS: readonly string[] = [
   "Workspace Overrides",
   "Combinations",
   "Quota Chip",
+  "Mute Intermediates",
   "Decision Layer",
   "→ Classify",
   "→ Review",
@@ -765,19 +784,20 @@ const ROW_LABELS: readonly string[] = [
   "Log Retention d",
 ];
 
-/** Row indexes of the 0.2.0 rows (ROW_LABELS offsets). */
+/** Row indexes of the global-only rows (ROW_LABELS offsets). */
 const ROW_COMBOS = 8;
 const ROW_QUOTA = 9;
-const ROW_DECISION = 10;
-const ROW_CLASSIFY = 11;
-const ROW_REVIEW_SITE = 12;
-const ROW_GOAL = 13;
-const ROW_BACKEND = 14;
-const ROW_DECISION_MODEL = 15;
-const ROW_TIMEOUT = 16;
-const ROW_REVIEW_MODE = 17;
-const ROW_THRESHOLD = 18;
-const ROW_RETENTION = 19;
+const ROW_MUTE = 10;
+const ROW_DECISION = 11;
+const ROW_CLASSIFY = 12;
+const ROW_REVIEW_SITE = 13;
+const ROW_GOAL = 14;
+const ROW_BACKEND = 15;
+const ROW_DECISION_MODEL = 16;
+const ROW_TIMEOUT = 17;
+const ROW_REVIEW_MODE = 18;
+const ROW_THRESHOLD = 19;
+const ROW_RETENTION = 20;
 
 /** The three numeric decision rows with their bounds (left/right keys). */
 const DECISION_NUMBER_ROWS: Readonly<Record<number, { readonly key: "decisionTimeoutMs" | "decisionReviewThreshold" | "decisionLogRetentionDays"; readonly min: number; readonly max: number; readonly step: number }>> = {
@@ -787,8 +807,9 @@ const DECISION_NUMBER_ROWS: Readonly<Record<number, { readonly key: "decisionTim
 };
 
 /** Boolean rows toggled with space/enter. */
-const DECISION_TOGGLE_ROWS: Readonly<Record<number, "quotaEnabled" | "decisionEnabled" | "decisionClassify" | "decisionReview" | "decisionGoal">> = {
+const DECISION_TOGGLE_ROWS: Readonly<Record<number, "quotaEnabled" | "muteIntermediateText" | "decisionEnabled" | "decisionClassify" | "decisionReview" | "decisionGoal">> = {
   [ROW_QUOTA]: "quotaEnabled",
+  [ROW_MUTE]: "muteIntermediateText",
   [ROW_DECISION]: "decisionEnabled",
   [ROW_CLASSIFY]: "decisionClassify",
   [ROW_REVIEW_SITE]: "decisionReview",
@@ -968,7 +989,7 @@ function createConfigComponent(
     bump();
   };
 
-  const toggleDecision = (key: "quotaEnabled" | "decisionEnabled" | "decisionClassify" | "decisionReview" | "decisionGoal"): void => {
+  const toggleDecision = (key: "quotaEnabled" | "muteIntermediateText" | "decisionEnabled" | "decisionClassify" | "decisionReview" | "decisionGoal"): void => {
     if (draft.scope !== "global") {
       setStatus("Decision and quota settings are Global-only. Press Tab to switch scope.", "warning");
       return;
@@ -1569,6 +1590,7 @@ function createConfigComponent(
         case 7: return values.workspaceScoped ? "On" : "Off";
         case ROW_COMBOS: return `${Object.keys(draft.combos).length} configured — Enter to edit`;
         case ROW_QUOTA: return values.quotaEnabled ? "On" : "Off";
+        case ROW_MUTE: return values.muteIntermediateText ? "On" : "Off";
         case ROW_DECISION: return values.decisionEnabled ? "On" : "Off";
         case ROW_CLASSIFY: return values.decisionClassify ? "On" : "Off";
         case ROW_REVIEW_SITE: return values.decisionReview ? "On" : "Off";
@@ -1592,6 +1614,7 @@ function createConfigComponent(
         case 6: return sources.enabled;
         case 7: return sources.workspaceScoped;
         case ROW_QUOTA: return sources.quotaEnabled;
+        case ROW_MUTE: return sources.muteIntermediateText;
         case ROW_DECISION: return sources.decisionEnabled;
         case ROW_CLASSIFY: return sources.decisionClassify;
         case ROW_REVIEW_SITE: return sources.decisionReview;
