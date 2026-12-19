@@ -1544,6 +1544,11 @@ export function registerOrchestratorHooks(
             });
         if (budgetSpent) {
           pi.appendEntry(ENTRY_ROLE, doneEntry);
+          // R-6: keep the direct-write path consistent with `appendRole` —
+          // fold the appended entry into the runtime state immediately, so
+          // the in-memory branch and the direct write converge here instead
+          // of waiting for the next reconcile / EntryRenderer pass.
+          runtime.applyCommittedEntry(ctx.sessionManager.getBranch().at(-1));
           if (lateInputReport) ctx.ui.notify(LATE_INPUT_UI_NOTICE, "warning");
           return { entries: [], continue: false };
         }
