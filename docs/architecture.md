@@ -989,3 +989,72 @@ export const ALL_THINKING_LEVELS = [
 | **WP-15a** | 入口总装配与 `MockPiHarness` | WP-08a..WP-14 | `index.ts`, `test/integration/harness.ts` | `index.ts` 全闭包零模块级可变态完成全部注册接线；`MockPiHarness` 仿真 `ExtensionAPI`/`SessionManager`/`ModelRegistry`/`renderBeforeBind` 与边界提交协议；`npm run typecheck` 通过 |
 | **WP-15b** | 全量 Layer 2 集成测试套件 | WP-15a | `test/integration/*.test.ts` | 覆盖 `renderBeforeBind` 折叠、`message_update` 预登记、非 TUI 边界对账、并发越权与当轮 Guardrail 隔离、`pendingOff` 方案 A、续接首步工具暴露、中段空壳裁剪与 `sourceInfo.path` 归属核验；Layer 1 + Layer 2 全绿且 `setActiveTools` 调用 === 0 |
 | **WP-16** | 真实 `pi` CLI 冒烟、双模式验收与文档 | WP-15b | `test/smoke/smoke.mjs`, `README.md` | 真实 `pi -e` 零警告加载；完成第 8 节 5 个双模式验收场景（含 `fullscreen` 滚轮与兄弟扩展防冲突实测）与 `README.md` 编写 |
+
+---
+
+## 11. Dual-host run model
+
+The orchestrator runs unchanged on regular pi (`>= 1.8.0`) and on pi-durable-tui `0.16.0`. The two hosts differ in when `before_agent_start` fires, whether a `turn_end` return value is honored and persisted, and whether continuations are capped. One code path serves both hosts: run identity is tracked explicitly, state-bearing writes are routed through boundaries both hosts persist, and the only host-dependent decisions live in the continuation-budget module (ADR-0006, ADR-0007).
+
+### 11.1 Run chain tracking
+
+A **run chain** spans one user task: every run segment from the first start of its work to the host's settle. Settle continuations (executor→review), retry/overflow continuations, restart resumes, and queued-input segments all start a new segment *without* a `before_agent_start` event, on both hosts. The `SessionRuntime` therefore tracks the chain with instance-level fields:
+
+- `chainActive` — a chain is in progress; set at `before_agent_start` / `agent_start`, cleared at `agent_settled` and session events.
+- `runStarted` / `segmentAnnounced` — whether the current segment has had its full start handling / has announced a start; the pair tolerates a failed `_prepareRun` (a trailing `agent_end` without `agent_settled`) and per-segment `agent_end` semantics.
+- `chainContinues` / `queuedInputsInChain` — continuations spent in this chain and busy-time inputs that may each cost the host one continuation.
+- `finalReview` — the current review is the final one; handoff closed.
+- `undeliveredRunInputs` — bounded list of busy-time inputs that have not reached any request context; exists only to power the end-of-chain notification.
+
+All fields reset at `agent_settled` and session events via `resetRunTracking()`. Nothing is persisted; the host's own continuation counter is likewise an in-process value that resets with it.
+
+### 11.2 Run-start compensation: reconcile only, never write
+
+An idempotent, synchronous `ensureRunStarted` compensation runs at `agent_start` (unconditional, marks the chain), at `turn_start` (before role lock), and at `context_with_system` (chain-only). It reconciles in-memory state — notably `isRunning`, so the Dock shows running across review segments — and nothing else: it never writes entries and never performs a user-turn transition. Busy-time inputs therefore keep the current role on both hosts, which matches the stable 0.2.1 behavior (there, a busy-time input is digested inside the current run and 0.2.1 never wrote a `user` entry for it). Compensation is idempotent per segment, so segments that do emit `before_agent_start` are unaffected and stable output stays byte-identical (ADR-0006).
+
+### 11.3 Guardrail dual path
+
+The step cap and consecutive-failure check share one pure predicate, evaluated at two boundaries:
+
+- On non-durable hosts, `turn_end` keeps the 0.2.1 behavior: the guardrail returns `{ entries, continue: true }`, so an over-limit Executor returns to the Planner within the same step.
+- On pi-durable-tui, the `turn_end` return value is dropped and its staged entries never persist, so `turn_end` carries no state there (it returns `undefined` and writes nothing; the streaming `/orchestrator off` entry is direct-written via `appendEntry` instead). The same predicate is evaluated in `agent_before_settle`, whose entries persist through the settle boundary on both hosts. This is also stable's fallback path and cannot double-fire, because a `turn_end` guardrail already switched the role to Planner.
+
+The trade-off: on durable the guardrail takes effect when the executor run ends, not mid-step. This is documented in the README's known-differences list.
+
+### 11.4 Continuation budget and the final review
+
+pi-durable-tui aborts a chain with `continuation limit reached (5)` once five consecutive continuations are consumed. The orchestrator closes out on its own instead: a pure decision module computes the remaining review budget per chain — unlimited on regular pi, and `max(1, 5 − queued-input reservations)` on durable. Each busy-time queued input conservatively reserves one continuation; the reservation is refunded when the input is confirmed to have entered a request context, and at each settle boundary the `agent_before_settle` handler zeroes the remaining reservation before the final-review and budget decisions read it — unless `ctx.hasPendingMessages()` says the host still holds queued input, in which case the handler early-exits and the reservation stands. An input sent while a run is in progress is silently dropped by the host (§11.6), so it never costs the host a continuation; zeroing at the settle boundary keeps such a dropped input from occupying the budget.
+
+Before every `continue:true` the settle handler checks whether the upcoming review is the last the budget allows. If so it becomes the **final review**: the hidden boundary notice tells the Planner to verify and report instead of handing off, the UI warns once, the role prompt carries a final-review instruction, and `orchestrator_handoff` calls by the Planner are refused by a hard `tool_call` gate on both hosts. The done entry at that boundary is direct-written via `appendEntry`, so a host that rejects the boundary cannot drop it; a message arriving during the final review is reported once with a request to resend. On regular pi the budget is infinite, the final-review branch is unreachable, and behavior is identical to 0.2.1.
+
+### 11.5 Host identification: scope of use
+
+`isDurableHost()` reads `PI_DURABLE_SESSION_ID` fresh on every call, never cached. The variable is written *after* `session_start`, so it must only be consulted from events after that point — not at extension load time, not inside `session_start`, and never as a session identifier. Two kinds of decisions depend on it, at four call sites: the `turn_end` short-circuit, consulted twice in the `turn_end` handler, and the continuation budget, consulted twice in the `agent_before_settle` handler; every other use is observational — the `Host:` status line, a diagnostic log prefix, and the observed `toolRendererEngaged` value behind the `Tool folding:` status line. It never gates renderer or tool registration (ADR-0007).
+
+### 11.6 Undelivered run input notification
+
+Measured on pi-durable-tui 0.16.0: a user message sent while a run is in progress is acknowledged by the host but silently dropped — it never enters a request, never starts a run, and never reaches the session store (verified with and without extensions loaded, so it is host behavior). The orchestrator observes busy-time inputs, clears the marker when an input is confirmed present in a request context, and at `agent_settled` emits one warning listing the original text (whitespace-folded, truncated) of every input that was never processed, then clears the list. It does not start a new run, does not re-inject, and cannot deliver on the user's behalf; the only remedy is the resend requested in the notice. Slash-prefixed inputs, which the host expands, are matched by timestamp instead of exact text.
+
+## Tail State
+
+The orchestrator keeps the system prompt byte-invariant for the whole session and moves every dynamic piece into a per-request tail notice on the last user message. This is what lets both hosts keep a stable provider-visible request shape (dual-host run model above; see the README's [Using it on pi-durable-tui](../README.md#using-it-on-pi-durable-tui) section for the user-facing view). ADR-0008 records the decision and its rejected alternatives; ADR-0009 covers the serial task-graph ledger that feeds the review tail.
+
+1. **Static prompt section.** The role section injected into the head system message is `staticOrchestratorPrompt()`, which returns the module constant `ORCHESTRATOR_STATIC_PROMPT` (`src/core/prompts.ts:402-405`) — no runtime state is interpolated, so the section is byte-identical on every request of the session (`src/runtime/hooks.ts:1465-1470`). While inactive the section is not injected at all.
+
+2. **Dynamic state rides the tail.** Everything that varies — role, plan, review round, thresholds, decision-style text, extra tools, hints — is rendered by `tailNotice` as a `<orchestrator-state>` notice and appended to the end of the anchor message: the last text-bearing `user` message, else the first message after `messages[0]` (`findTailAnchor`, `src/runtime/tool-visibility.ts:154-170`). The tail is merged into that message's content in place — the tail merge itself adds no message and removes none (`projectContextWithSystem`, `src/runtime/tool-visibility.ts:334-389`; the surrounding projection can still prepend a fresh system head when `messages[0]` is not a system message (`:343-344`) and prune `index > 0` system messages left as empty shells by the tool filter (`:374-383`)).
+
+3. **Phase-stable fields.** The tail carries phase-level fields only: the varying numbers it contains (step cap, failure threshold, review round ceiling) are thresholds of the current phase, not per-step counters (`src/core/prompts.ts:433-447` "numbers are thresholds, not counters"; `src/runtime/hooks.ts:610-672`). Decision-layer text is a phase-persistent slot, not a one-shot field: the classify notice / goal hint render on every planner first-pass request until the next `classifyUserTurn` cycle, the review hint on every review-phase request until the next `prefetchReviewHint` cycle, and reading them in `context_with_system` does not clear them (`src/runtime/hooks.ts:1438-1464`, slots reset at `src/runtime/hooks.ts:804-805` and `:846`). Within one phase, every request therefore carries a byte-identical tail. When an asynchronous decision result arrives mid-phase, the slot is set once when its call resolves (classify `src/runtime/hooks.ts:815-822`, goal `:826-837`, review `:847-854` — classify and goal are two independent calls, so with both enabled the tail can change twice within one phase), and a parked hint can never flicker the tail repeatedly. Which slots a request reads is per-phase: the review branch reads only the review hint, the planner first-pass branch only the classify notice / goal hint, and an Executor-phase request reads none of them — so a review hint parked before the review request still reaches the review phase, while a first-pass hint stays parked in its slot (cleared at the next `classifyUserTurn`) and is never copied into a review request (`src/runtime/hooks.ts:1450-1464`; `test/integration/combos-and-decision.test.ts:374`).
+
+4. **`<task_results>` is review-only.** The authoritative task ledger is read live from the open task run and rendered only in the planner review branch of the tail — the first-pass branch has no `taskResults` field (`src/runtime/hooks.ts:624-627`; `src/core/prompts.ts:548-576` vs. `:527-547`).
+
+5. **Provider-shape evidence.** `test/unit/tail-state-provider-shape.test.ts` projects the same conversation at step k and step k+1 (only an assistant/toolResult pair added) through pi-ai's real provider converters (`anthropic-messages`, `openai-completions`, `google-generative-ai`, `bedrock-converse-stream`) and asserts: step k's message JSON is a byte prefix of step k+1's after stripping cache markers, `<orchestrator-state` sits in the same (user) message in both steps — merged, never a new message — and no adjacent user messages exist (Bedrock rejects that shape). This pins the wire shape offline; it does not measure cache-hit behaviour on real model providers.
+
+## Maintainer facts
+
+Facts a maintainer needs to know about the import graph and naming introduced here; none of them are behaviour changes.
+
+1. **Runtime → tools value import.** `src/runtime/hooks.ts` imports `skillRunPlan` from `src/tools/handoff.ts` as a runtime value (`src/runtime/hooks.ts:94-99`). This is the first runtime-layer value import from `src/tools/handoff.ts` — and the first tools-layer value import in `hooks.ts` — but not the first runtime→tools value import: the earlier precedent is `src/runtime/decision-style-ask.ts` importing `askUserQuestions` from `src/tools/ask-user-question.ts`. There is no cycle: `handoff.ts` does not import `hooks.ts` (its only runtime-layer reference is `import type { SessionRuntime }`, `src/tools/handoff.ts:45`). Every other hooks→tools reference is `import type` only — `CommitHandoffOptions`, `commitHandoff as CommitHandoffFn`, `HandoffResultDetails` (`src/runtime/hooks.ts:100-104`) — and the same-named `OrchestratorHookCallbacks` interface declared in `handoff.ts` (`src/tools/handoff.ts:151-158`) is not imported anywhere. The design rule "hooks.ts does not import tools/" is thereby narrowed to *type-only* injection for callbacks; the recorded rationale lives in the comment at the import site.
+
+2. **Host-floor dependency on `parseSkillBlock`.** `parseSkillBlock` is statically imported from the host package root `@earendil-works/pi-coding-agent` (`src/runtime/hooks.ts:48-52`). Both supported hosts (1.8.0 and 1.10.0) export it from `dist/index.d.ts`, so the dynamic-import fallback for older hosts was never built: if a future host removes that export, the extension fails at load time instead of degrading.
+
+3. **Duplicate exported name `OrchestratorHookCallbacks`.** Two modules each export an interface of that name: `src/runtime/hooks.ts:134-169` (the composition-root callback contract) and `src/tools/handoff.ts:151-158` (a one-member shape around the programmatic `commitHandoff` commit callback). `handoff.ts`'s interface is not imported anywhere — `hooks.ts` reaches the tools layer only through the `skillRunPlan` value import and the `import type` aliases above — so the collision is inert; it is known and intentionally not renamed.

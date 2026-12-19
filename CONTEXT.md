@@ -31,6 +31,32 @@ Definitions only. This file states what each term means, not how anything is bui
 - **Phase**: A named stretch of the run with a clear purpose and boundary, such as planning, execution, or review. Phases give the user a stable way to talk about where the work is.
   _Avoid_: step, stage, state, segment, mode.
 
+- **Task Graph**: The optional structured form a Plan may take at handoff: named tasks with dependencies, write scopes and per-task verification, ordered for serial execution. It is validated before the handoff commits; an invalid graph never reaches execution.
+  _Avoid_: workflow, parallel plan, sprint board, dependency tree.
+
+- **Task Ledger**: The authoritative per-round record of task execution: each task's status, outcome, changed files, verification result and recorded write-scope breaches. It is what the Planner reads back at review, ahead of the Executor's prose.
+  _Avoid_: task list, progress log, changelog, status table.
+
+## Run model concepts
+
+- **Run Chain**: The whole sequence of run segments that belongs to one user task, from the first start of its work to the moment the host settles. A chain stays one task even though the host may start several of its segments internally, without a user turn. It is the unit the orchestrator counts reviews and budgets continuations against.
+  _Avoid_: session, turn, loop, task chain, branch.
+
+- **Undelivered Run Input**: A user message that arrived while a run was in progress and never reached the request context of any segment of its run chain. It exists only as a pending observation the orchestrator holds until the chain ends; the orchestrator can report it and ask the user to resend, but cannot deliver it.
+  _Avoid_: dropped message, queued input, lost prompt, backlog.
+
+- **Continuation Budget**: The number of executor-to-review continuations a run chain may still spend before it must wrap up. It exists where the host enforces its own cap on consecutive continuations; the orchestrator closes out on its own terms instead of hitting that cap.
+  _Avoid_: retry limit, review quota, round counter, token budget.
+
+- **Final Review**: The last review of a run chain under a finite continuation budget. Handoff is closed for it: the Planner verifies the work against the plan and reports the outcome to the user instead of sending it back.
+  _Avoid_: last round, wrap-up phase, shutdown review, terminal pass.
+
+- **Run-Start Compensation**: The idempotent catch-up that brings a run segment which started without a user turn to the same tracking state as one that had it. It reconciles in-memory state only; it never writes entries and never turns a busy-time input into a new user turn.
+  _Avoid_: replay, recovery, backfill, migration, repair.
+
+- **Tail State**: The current orchestration state — active role, plan, review round, thresholds — delivered as a notice appended to the end of the latest user message instead of the system prompt. It carries phase-level facts only and changes when the phase changes, never step by step.
+  _Avoid_: system prompt, status line, progress feed, banner, header.
+
 ## Interface and observability concepts
 
 - **Phase Card**: The compact visual surface that represents one phase as it unfolds, showing its current status and a summary of the work done inside it. It updates in place instead of adding a fresh entry for every internal action.
@@ -49,3 +75,6 @@ Definitions only. This file states what each term means, not how anything is bui
 
 - **Workspace Override**: A workspace-scoped setting that replaces a default for that workspace alone, letting a project shape orchestration behavior without changing the shared configuration. Its scope is the place of work, not a single run.
   _Avoid_: local config, project preset, environment variable, per-session setting, patch.
+
+- **Decision Style**: A session's record of which decision categories need the user's sign-off before they are written into a plan. `none` means every category is decided by the agent; unconfigured means the loop asks once before the first handoff and saves the answer to the global configuration.
+  _Avoid_: permission mode, approval policy, autonomy level, preference survey.

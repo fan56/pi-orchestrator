@@ -13,6 +13,13 @@
  *   - `pi.setModel()` checks credentials and emits `model_select`, returning
  *     `false` without emitting when auth is missing.
  *
+ * Dual-host semantics (design §3.1): `dispatchInput` fires the pre-expansion
+ * `input` event; `startRunWithoutBeforeAgentStart()` / `dispatchFirstRunRequest()`
+ * start runs with `agent_start` but no `before_agent_start` (durable queued /
+ * continued / resumed runs), in both A-1 orders; `turnEndMemoryOnly` keeps
+ * turn_end drafts out of `restartFromPersisted()`, which rebuilds the session
+ * from persisted entries only.
+ *
  * Every harness owns an isolated temp config file under `os.tmpdir()` so no
  * test can touch `~/.pi/agent/pi-orchestrator.json`. `dispose()` clears timers
  * (through `session_shutdown`), unsubscribes handlers and removes the file.
@@ -29,6 +36,8 @@ import type {
   ExtensionCommandContext,
   ExtensionContext,
   ExtensionToolContext,
+  InputEventResult,
+  InputSource,
 } from "@earendil-works/pi-coding-agent";
 
 /** `ExtensionMode` is declared in the host's types.d.ts but not re-exported. */
@@ -132,7 +141,16 @@ export interface MockBoundaryOptions {
   readonly discardBoundaryDrafts?: boolean;
   /** Override the harness mode for this one commit (TUI triggers renderers). */
   readonly tui?: boolean;
+  /**
+   * Commit the returned drafts to the in-memory branch only: they disappear
+   * on `restartFromPersisted()`, like durable, which never persists boundary
+   * return values (upstream `_commitBoundaryDrafts` is memory-only).
+   */
+  readonly turnEndMemoryOnly?: boolean;
 }
+
+/** Ordering of `agent_start` relative to the first `context_with_system` of a run. */
+export type MockRunOrder = "start-first" | "request-first";
 
 export interface MockHarnessOptions {
   /** `tui` by default; `print` / `json` / `rpc` disable entry renderers. */
@@ -144,6 +162,18 @@ export interface MockHarnessOptions {
   readonly extensionSourcePath?: string;
   /** Skip writing the ready-to-use planner/executor config into temp dir. */
   readonly skipDefaultConfig?: boolean;
+  /**
+   * `start-first` (default, stable pi) emits `agent_start` before the run's
+   * first `context_with_system`; `request-first` (A-1) inverts the order.
+   */
+  readonly runOrder?: MockRunOrder;
+  /**
+   * Whether `agent_end` fires at the end of every run segment (A-3, stable
+   * pi, default `true`). `false` simulates a host with no per-segment
+   * `agent_end`: `dispatchAgentEnd()` is a no-op, so the next segment's
+   * `agent_start` compensation must still start the run (C-05b I-R11).
+   */
+  readonly agentEndPerSegment?: boolean;
 }
 
 export const DEFAULT_PLANNER_MODEL: MockModel = {
@@ -245,6 +275,18 @@ export class MockPiHarness {
   activeToolsFilter: ((names: string[]) => string[]) | null = null;
   /** Consecutive return values of `pi.setModel()`; `true` is the default. */
   setModelResultQueue: boolean[] = [];
+  /**
+   * Whether `agent_start` fires before ("start-first", stable default) or
+   * after ("request-first", A-1) the run's first `context_with_system`;
+   * consumed by `dispatchFirstRunRequest()`.
+   */
+  runOrder: MockRunOrder;
+
+  /**
+   * A-3: `true` (stable default) fires `agent_end` per run segment;
+   * `false` suppresses it so only the settle boundary ends a segment.
+   */
+  agentEndPerSegment: boolean;
 
   /**
    * Decision-layer observation: when set, `ctx.modelRegistry` exposes
@@ -293,6 +335,8 @@ export class MockPiHarness {
   private thinkingLevel = "medium";
   private pendingMessages = false;
   private idle = true;
+  /** Entries committed with `turnEndMemoryOnly`; dropped on restart. */
+  private readonly memoryOnlyEntryIds = new Set<string>();
 
   readonly pi: ExtensionAPI;
 
@@ -300,6 +344,8 @@ export class MockPiHarness {
     this.modeValue = options.mode ?? "tui";
     this.cwd = options.cwd ?? process.cwd();
     this.extensionSourcePath = options.extensionSourcePath ?? "/test/pi-orchestrator/index.ts";
+    this.runOrder = options.runOrder ?? "start-first";
+    this.agentEndPerSegment = options.agentEndPerSegment ?? true;
 
     if (options.configPath !== undefined) {
       this.configPath = options.configPath;
@@ -439,6 +485,34 @@ export class MockPiHarness {
       firstKeptEntryId: this.leafId,
       tokensBefore: 1000,
     });
+  }
+
+  /**
+   * Simulate a host restart: the session manager is rebuilt from persisted
+   * entries only. Entries committed with `turnEndMemoryOnly` (and any entry
+   * appended below them) are re-parented onto the nearest persisted
+   * ancestor, so memory-only drafts disappear from the branch.
+   */
+  restartFromPersisted(): void {
+    if (this.memoryOnlyEntryIds.size === 0) return;
+    const kept: MockSessionEntry[] = [];
+    const keptIds = new Set<string>();
+    for (const entry of this.entries) {
+      if (this.memoryOnlyEntryIds.has(entry.id)) continue;
+      if (entry.parentId !== null && !keptIds.has(entry.parentId)) {
+        // Entries are appended in order, so the nearest kept predecessor is
+        // the nearest persisted ancestor of the dropped parent chain.
+        entry.parentId = kept.length === 0 ? null : kept[kept.length - 1].id;
+      }
+      kept.push(entry);
+      keptIds.add(entry.id);
+    }
+    this.entries.length = 0;
+    this.entries.push(...kept);
+    this.byId.clear();
+    for (const entry of kept) this.byId.set(entry.id, entry);
+    this.leafId = kept.length === 0 ? null : kept[kept.length - 1].id;
+    this.memoryOnlyEntryIds.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -633,7 +707,11 @@ export class MockPiHarness {
     return tui;
   }
 
-  private commitDraft(draft: Record<string, unknown>, tui: boolean): MockSessionEntry | undefined {
+  private commitDraft(
+    draft: Record<string, unknown>,
+    tui: boolean,
+    memoryOnly = false,
+  ): MockSessionEntry | undefined {
     const customType = readString(draft, "customType");
     const type = readString(draft, "type");
     if (customType === "" && type !== "custom_message") return undefined;
@@ -645,6 +723,7 @@ export class MockPiHarness {
       details: draft.details,
       data: draft.data,
     });
+    if (memoryOnly) this.memoryOnlyEntryIds.add(entry.id);
     if (this.commitsEntryRenderer(tui) && entry.type === "custom" && entry.customType !== undefined) {
       this.invokeEntryRenderer(entry.customType, entry, "boundary");
     }
@@ -713,6 +792,23 @@ export class MockPiHarness {
     await this.emit("model_select", { model, previousModel, source });
   }
 
+  /**
+   * Fire the `input` event (before agent processing, pre-expansion text) and
+   * resolve with the last handler's result. Pure observation driver: unlike
+   * the run drivers it does not flip the harness idle flag — the host only
+   * leaves idle when the resulting run actually starts.
+   */
+  async dispatchInput(input: {
+    text: string;
+    source: InputSource;
+    streamingBehavior?: "steer" | "followUp";
+  }): Promise<InputEventResult | undefined> {
+    const base: Record<string, unknown> = { text: input.text, source: input.source };
+    if (input.streamingBehavior !== undefined) base.streamingBehavior = input.streamingBehavior;
+    const result = await this.emit("input", base);
+    return result as InputEventResult | undefined;
+  }
+
   async dispatchBeforeAgentStart(messageType: "user" | "custom" = "user", prompt = "test prompt"): Promise<void> {
     this.idle = false;
     await this.emit("before_agent_start", { messageType, prompt });
@@ -724,8 +820,33 @@ export class MockPiHarness {
     await this.emit("agent_start", {});
   }
 
+  /**
+   * Start a run WITHOUT `before_agent_start`, exactly like durable for queued
+   * busy-time inputs, settle continuations and restart resumes: it only
+   * emits `agent_start` (PDT event-adapter.ts:504-510).
+   */
+  async startRunWithoutBeforeAgentStart(): Promise<void> {
+    await this.dispatchAgentStart();
+  }
+
+  /**
+   * Dispatch the first request of a run according to `runOrder`:
+   * `start-first` emits `agent_start` before the first `context_with_system`
+   * (stable pi), `request-first` after it (A-1). Exactly one of each is
+   * emitted, so both orders exercise the same run start.
+   */
+  async dispatchFirstRunRequest(messages: unknown[]): Promise<unknown[]> {
+    if (this.runOrder === "start-first") await this.dispatchAgentStart();
+    const projected = await this.emitContextWithSystem(messages);
+    if (this.runOrder === "request-first") await this.dispatchAgentStart();
+    return projected;
+  }
+
   /** Safety net when `_prepareRun()` throws after `before_agent_start`. */
   async dispatchAgentEnd(): Promise<void> {
+    // A-3 false (agentEndPerSegment=false): no per-segment agent_end, the
+    // host stays busy until the settle boundary — idle untouched.
+    if (!this.agentEndPerSegment) return;
     this.idle = true;
     await this.emit("agent_end", {});
   }
@@ -792,7 +913,7 @@ export class MockPiHarness {
 
     const committed: MockSessionEntry[] = [];
     for (const draft of entries) {
-      const entry = this.commitDraft(draft, tui);
+      const entry = this.commitDraft(draft, tui, options.turnEndMemoryOnly === true);
       if (entry !== undefined) committed.push(entry);
     }
     return { entries: committed, continue: shouldContinue, valid: true };

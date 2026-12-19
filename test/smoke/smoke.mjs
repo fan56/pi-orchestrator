@@ -5,6 +5,11 @@
  *
  * Run: node test/smoke/smoke.mjs
  *
+ * With `PI_SMOKE_HOST_BIN=<host CLI entry|package dir>` set, Proof A runs the
+ * durable variant against that host (e.g. pi-durable-tui) instead of the
+ * upstream CLI; `--no-session` is upstream-only and the durable host is
+ * isolated through a temporary `PI_CODING_AGENT_DIR`.
+ *
  * Three independent proofs:
  *   A. Real `pi --mode rpc`: extension load, model/command catalog, sibling
  *      coexistence, `/orchestrator status`, `/orchestrator off` no-op.
@@ -28,23 +33,69 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import {
+  resolveDurableCliEntry,
   resolveHostDepDir,
   resolveHostPkgDir,
   resolvePiCliEntry,
+  smokeRpcArgs,
 } from "../../scripts/host-resolver.mjs";
 
 const REPO = resolve(import.meta.dirname, "../..");
 // Extension root, overridable when smoke-testing an installed copy.
 const EXT_DIR = process.env.PI_SMOKE_EXT_DIR || REPO;
 const PI = process.execPath;
+
+// ---------------------------------------------------------------------------
+// WP-13a tail-state role detection
+// ---------------------------------------------------------------------------
+// The system-prompt section is a byte-invariant static text
+// (`staticOrchestratorPrompt()` in src/core/prompts.ts) that merely quotes
+// `<orchestrator-state role="executor">` as sample text; the live role rides
+// the tail `<orchestrator-state role="...">` notice appended to the anchor
+// user message. Detection therefore scans NON-system messages only and takes
+// the LAST notice (the latest notice wins).
+
+const ROLE_TAG_RE = /<orchestrator-state role="(planner|executor)"/g;
+
+function messageText(message) {
+  if (typeof message?.content === "string") return message.content;
+  if (Array.isArray(message?.content)) {
+    return message.content.map((part) => (typeof part === "string" ? part : part?.text ?? "")).join("");
+  }
+  return "";
+}
+
+/** Role of the latest tail `<orchestrator-state>` notice in a message list ("planner" / "executor" / null). */
+function tailStateRole(messages) {
+  let role = null;
+  for (const message of messages ?? []) {
+    if (message?.role === "system") continue;
+    for (const match of messageText(message).matchAll(ROLE_TAG_RE)) role = match[1];
+  }
+  return role;
+}
+
+/** Text of the latest complete tail `<orchestrator-state>` notice in a message list, or "". */
+function tailStateNotice(messages) {
+  let notice = "";
+  for (const message of messages ?? []) {
+    if (message?.role === "system") continue;
+    for (const match of messageText(message).matchAll(/<orchestrator-state[\s\S]*?<\/orchestrator-state>/g)) {
+      notice = match[0];
+    }
+  }
+  return notice;
+}
 let HOST_PKG;
 let PI_ENTRY;
 try {
@@ -59,6 +110,30 @@ const SIBLINGS = (process.env.PI_SMOKE_SIBLINGS ?? "")
   .split(/[,:]/)
   .map((entry) => entry.trim())
   .filter(Boolean);
+
+// Optional non-upstream host (C-04): PI_SMOKE_HOST_BIN points at the host CLI
+// entry script (still executed with node) or at a host package directory
+// (resolved through resolveDurableCliEntry). When set, Proof A runs the
+// durable variant against that host; Proof C is skipped because its stub
+// provider registers classes imported from the upstream pi-ai dist.
+function resolveSmokeHostBin(value) {
+  let stat;
+  try {
+    stat = statSync(value);
+  } catch {
+    // Treated as neither file nor directory below.
+  }
+  if (stat?.isFile()) return resolve(value);
+  if (stat?.isDirectory()) return resolveDurableCliEntry(resolve(value));
+  throw new Error(
+    `[smoke] PI_SMOKE_HOST_BIN is set to ${value}, but it is neither an existing file nor a directory.`,
+  );
+}
+let DURABLE_ENTRY;
+if (process.env.PI_SMOKE_HOST_BIN !== undefined && process.env.PI_SMOKE_HOST_BIN !== "") {
+  DURABLE_ENTRY = resolveSmokeHostBin(process.env.PI_SMOKE_HOST_BIN);
+}
+const DURABLE_HOST = DURABLE_ENTRY !== undefined;
 
 const ROOT = mkdtempSync(join(tmpdir(), "pi-orchestrator-smoke-"));
 process.on("exit", () => {
@@ -96,14 +171,14 @@ registerHooks({
 // ---------------------------------------------------------------------------
 // Result reporting
 // ---------------------------------------------------------------------------
-const checks = [];
-function expect(label, ok, detail = "") {
+export const checks = [];
+export function expect(label, ok, detail = "") {
   const passed = Boolean(ok);
   checks.push({ label, ok: passed, detail });
   process.stdout.write(`${passed ? "PASS" : "FAIL"}  ${label}${detail ? `  [${detail}]` : ""}\n`);
   return passed;
 }
-function section(title) {
+export function section(title) {
   process.stdout.write(`\n=== ${title} ===\n`);
 }
 
@@ -131,7 +206,7 @@ function pickSmokeModel(modelRuntime, provider, preferredIds) {
 }
 
 /** Build a valid orchestrator config from two concrete physical models. */
-function makeOrchestratorConfig(plannerModel, executorModel) {
+export function makeOrchestratorConfig(plannerModel, executorModel) {
   return {
     version: 1,
     enabled: true,
@@ -147,7 +222,7 @@ function makeOrchestratorConfig(plannerModel, executorModel) {
 
 const SMOKE_PLAN = "# WP16 smoke task\n\n## Goal\nCreate one file in the temp repository.\n\n## Steps\n1. Write the output file.\n\n## Verification\n1. Confirm the file exists.";
 
-function makeAgentDir(prefix, config) {
+export function makeAgentDir(prefix, config) {
   const dir = mkdtempSync(join(ROOT, `${prefix}-`));
   if (config !== undefined) {
     writeFileSync(join(dir, "pi-orchestrator.json"), `${JSON.stringify(config, null, 2)}\n`);
@@ -234,14 +309,18 @@ function startTimerTracking() {
 // Proof A — real `pi --mode rpc`
 // ---------------------------------------------------------------------------
 function rpcRun(agentDir, extraExtensions) {
-  const args = [
-    "-e", EXT_DIR,
-    ...extraExtensions.flatMap((path) => ["-e", path]),
-    "--no-session", "--mode", "rpc",
-  ];
-  const child = spawn(PI, [PI_ENTRY, ...args], {
+  // PI_CODING_AGENT_DIR always points at a temp dir built by this script; for
+  // the durable host this is mandatory because it persists a session on every
+  // start (and PI_OFFLINE keeps its startup update check off the network).
+  const args = smokeRpcArgs(EXT_DIR, extraExtensions, { durable: DURABLE_HOST });
+  const entry = DURABLE_HOST ? DURABLE_ENTRY : PI_ENTRY;
+  const child = spawn(PI, [entry, ...args], {
     cwd: agentDir,
-    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+    env: {
+      ...process.env,
+      PI_CODING_AGENT_DIR: agentDir,
+      ...(DURABLE_HOST ? { PI_OFFLINE: "1" } : {}),
+    },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let stdout = "";
@@ -287,7 +366,54 @@ function rpcRun(agentDir, extraExtensions) {
   });
 }
 
+// Real (~/.pi) durable session directory, used to verify that the durable
+// host never escapes the temporary PI_CODING_AGENT_DIR built by this script.
+function realDurableSessionsDir() {
+  return join(homedir(), ".pi", "agent", "experimental", "durable-tui-sessions");
+}
+export function listRealDurableSessions() {
+  try {
+    return readdirSync(realDurableSessionsDir()).sort();
+  } catch {
+    return [];
+  }
+}
+
+// Proof A durable variant (C-04): same RPC surface against the
+// pi-durable-tui host, which always persists a session on start. Assertions
+// mirror the upstream Proof A load/catalog/command checks plus the isolation
+// guard on the real ~/.pi durable session directory.
+async function proofADurable() {
+  section("Proof A (durable host) — real durable CLI (--mode rpc) load, catalog, orchestrator commands");
+  const rpcConfig = makeOrchestratorConfig(
+    { provider: "smoke", id: "planner-smoke" },
+    { provider: "smoke", id: "executor-smoke" },
+  );
+  const sessionsBefore = listRealDurableSessions();
+  const run = await rpcRun(makeAgentDir("rpc-durable", rpcConfig), []);
+  const sessionsAfter = listRealDurableSessions();
+  const newSessions = sessionsAfter.filter((name) => !sessionsBefore.includes(name));
+
+  expect("A1 durable rpc exits 0 and stderr has zero error/warning/peerDeps", run.exitCode === 0 && !/(error|warning|failed|peerDependencies)/i.test(run.stderr), `exit=${run.exitCode} stderr=${JSON.stringify(run.stderr.slice(0, 300))}`);
+  expect("A2 durable rpc reports zero extension_error/error events", !run.events.some((event) => event.type === "extension_error" || event.type === "error"), `events=${run.events.length} nonJson=${run.nonJson.length}`);
+  const singleModels = run.byId.get("models")?.data?.models ?? [];
+  expect("A3 orchestrator/orchestrator present in the durable model catalog", singleModels.some((model) => model.provider === "orchestrator" && model.id === "orchestrator"), `models=${singleModels.length}`);
+  const singleCommands = run.byId.get("commands")?.data?.commands ?? [];
+  expect("A4 /orchestrator present in the durable command list", singleCommands.some((command) => command.name === "orchestrator"), `commands=${singleCommands.length}`);
+  const statusNotice = run.events.find((event) => event.type === "extension_ui_request" && event.method === "notify" && typeof event.message === "string" && event.message.includes("Orchestrator:"));
+  expect("A5 /orchestrator status responds normally over durable RPC", Boolean(statusNotice), statusNotice?.message?.split("\n")[0] ?? "no notify event");
+  const offNotice = run.events.find((event) =>
+    event.type === "extension_ui_request" && event.method === "notify" &&
+    typeof event.message === "string" && event.message.includes("already inactive"));
+  expect("A6 inactive /orchestrator off returns already inactive", Boolean(offNotice), offNotice?.message?.split("\n")[0] ?? "no notify event");
+  expect("A7 no new session directory under the real ~/.pi durable-tui-sessions", newSessions.length === 0, `added=${JSON.stringify(newSessions)} before=${sessionsBefore.length} after=${sessionsAfter.length}`);
+}
+
 async function proofA() {
+  if (DURABLE_HOST) {
+    await proofADurable();
+    return;
+  }
   section("Proof A — real pi CLI (--mode rpc) load, catalog, sibling coexistence");
   // Self-contained config: Proof A checks load/catalog/commands only and never
   // resolves routes against the host model catalog.
@@ -471,16 +597,22 @@ async function createScopedSession(prefix, options = {}) {
     const roleSection = systemMessages
       .map((message) => message.sections?.orchestrator_role)
       .find((value) => typeof value === "string" && value.length > 0) ?? "";
+    const stateNotice = tailStateNotice(context.messages);
+    const role = tailStateRole(context.messages);
     outbound.push({
       index: step,
       model: `${model.provider}/${model.id}`,
       tools: [...declared].sort(),
       roleSection,
+      role,
+      stateNotice,
     });
-    const isExecutor = roleSection.includes("## Your role: EXECUTOR");
+    const isExecutor = role === "executor";
     const script = options.scriptFactory({
       step,
       isExecutor,
+      role,
+      stateNotice,
       roleSection,
       model,
       state: driverState,
@@ -611,14 +743,18 @@ async function proofB() {
     const roleSection = systemMessages
       .map((message) => message.sections?.orchestrator_role)
       .find((value) => typeof value === "string" && value.length > 0) ?? "";
+    const stateNotice = tailStateNotice(context.messages);
+    const role = tailStateRole(context.messages);
     outbound.push({
       index: step,
       model: `${model.provider}/${model.id}`,
       tools: [...declared].sort(),
       roleSection,
+      role,
+      stateNotice,
     });
 
-    const isExecutor = roleSection.includes("## Your role: EXECUTOR");
+    const isExecutor = role === "executor";
     let script;
     if (step === 0) {
       script = { text: "Plain reply before activation." };
@@ -733,13 +869,16 @@ async function proofB() {
   await waitForIdle();
   await session.waitForIdle?.();
 
-  const plannerFirst = outbound.find((entry) => entry.roleSection.includes("## Your role: PLANNER") && entry.index > 0);
-  expect("b2 Planner first step routes to Planner physical model with role prompt and all 4 tools", Boolean(plannerFirst) && plannerFirst.model === plannerLabel && ORCH_TOOLS.every((tool) => plannerFirst.tools.includes(tool)), JSON.stringify(plannerFirst ?? {}));
+  // WP-13a: the system section must be the byte-invariant static prompt and
+  // the role must ride the tail notice, never the system section.
+  const { staticOrchestratorPrompt } = await import(pathToFileURL(join(REPO, "src/core/prompts.ts")).href);
+  const plannerFirst = outbound.find((entry) => entry.role === "planner" && entry.index > 0);
+  expect("b2 Planner first step routes to Planner physical model with static prompt + tail planner notice and all 4 tools", Boolean(plannerFirst) && plannerFirst.model === plannerLabel && plannerFirst.roleSection === staticOrchestratorPrompt() && plannerFirst.stateNotice.includes('<orchestrator-state role="planner"') && ORCH_TOOLS.every((tool) => plannerFirst.tools.includes(tool)), JSON.stringify({ ...plannerFirst, roleSection: `<${plannerFirst?.roleSection?.length} chars>` } ?? {}));
 
   if (process.env.SMOKE_DEBUG === "1") {
     process.stdout.write("DEBUG outbound steps:\n");
     for (const entry of outbound) {
-      process.stdout.write(`  #${entry.index} ${entry.model} tools=${entry.tools.join(",")} role=${entry.roleSection.includes("## Your role: EXECUTOR") ? "executor" : entry.roleSection.includes("## Your role: PLANNER") ? "planner" : "none"}\n`);
+      process.stdout.write(`  #${entry.index} ${entry.model} tools=${entry.tools.join(",")} role=${entry.role ?? "none"}\n`);
     }
     process.stdout.write("DEBUG branch entries:\n");
     for (const entry of sessionManager.getBranch()) {
@@ -771,15 +910,15 @@ async function proofB() {
   const sameReplyWrite = plannerWrites[1];
   expect("b5 concurrent [handoff, write] in one reply: handoff succeeds, same-batch write stays blocked", Boolean(handoffResult && handoffResult.isError !== true && /Handoff accepted/i.test(textOf(handoffResult)) && sameReplyWrite && resultFor(sameReplyWrite.id)?.isError === true), `handoff=${textOf(handoffResult).slice(0, 120)}`);
 
-  const executorStep = outbound.find((entry) => entry.roleSection.includes("## Your role: EXECUTOR"));
-  expect("b6a next step auto-routes to Executor physical model and hides orchestrator_handoff", Boolean(executorStep) && executorStep.model === executorLabel && !executorStep.tools.includes("orchestrator_handoff"), JSON.stringify(executorStep ?? {}));
+  const executorStep = outbound.find((entry) => entry.role === "executor");
+  expect("b6a next step auto-routes to Executor physical model via the tail executor notice and hides orchestrator_handoff", Boolean(executorStep) && executorStep.model === executorLabel && executorStep.stateNotice.includes('<orchestrator-state role="executor">') && !executorStep.tools.includes("orchestrator_handoff"), JSON.stringify({ ...executorStep, roleSection: `<${executorStep?.roleSection?.length} chars>` } ?? {}));
   expect("b6b Executor todo_write + write succeed on the real filesystem", existsSync(join(cwd, "executor-output.txt")) && readFileSync(join(cwd, "executor-output.txt"), "utf8").includes("written by the real write tool") && generatedCalls.some((call) => call.name === "todo_write" && call.role === "executor") && generatedCalls.some((call) => call.name === "write" && call.role === "executor" && resultFor(call.id)?.isError !== true) && existsSync(join(cwd, "planner-illegal.txt")) === false && existsSync(join(cwd, "planner-illegal-2.txt")) === false);
   const roleReasons = branch
     .filter((entry) => entry.type === "custom" && entry.customType === "orchestrator:role")
     .map((entry) => entry.data?.reason);
   expect("b6c Executor settle automatically returns to Planner review (continue:true)", roleReasons.includes("review"), `reasons=${JSON.stringify(roleReasons)}`);
 
-  const reviewStep = outbound.filter((entry) => entry.index > 0 && entry.roleSection.includes("## Your role: PLANNER")).at(-1);
+  const reviewStep = outbound.filter((entry) => entry.index > 0 && entry.role === "planner").at(-1);
   expect("b7 Planner review exposes orchestrator_handoff again and final branch entry is done", Boolean(reviewStep) && reviewStep.tools.includes("orchestrator_handoff") && roleReasons.at(-1) === "done", `last=${roleReasons.at(-1)}`);
 
   expect("B7b real engine reports zero extension errors", extensionErrors.length === 0, JSON.stringify(extensionErrors.slice(0, 3)));
@@ -829,9 +968,9 @@ async function proofBReview() {
   const state = {};
   const run = await createScopedSession("sdk-review", {
     driverState: state,
-    scriptFactory: ({ step, isExecutor, roleSection }) => {
+    scriptFactory: ({ step, isExecutor, stateNotice }) => {
       if (step === 0) return { text: "Plain reply before activation." };
-      const inReview = roleSection.includes("## Review context");
+      const inReview = stateNotice.includes('<orchestrator-state role="planner" mode="review">');
       if (!isExecutor && !inReview && !state.firstHandoff) {
         state.firstHandoff = true;
         return { text: "First handoff.", toolCalls: [{ name: "orchestrator_handoff", arguments: { plan: SMOKE_PLAN } }] };
@@ -869,13 +1008,13 @@ async function proofBReview() {
   const branch = run.getBranch();
   if (process.env.SMOKE_DEBUG === "1") {
     process.stdout.write(`DEBUG B-review steps=${run.stepCount()} outbound=${run.outbound.length}\n`);
-    for (const entry of run.outbound) process.stdout.write(`  #${entry.index} ${entry.model} role=${entry.roleSection.includes("## Your role: EXECUTOR") ? "executor" : entry.roleSection.includes("## Your role: PLANNER") ? "planner" : "none"} review=${entry.roleSection.includes("## Review context")}\n`);
+    for (const entry of run.outbound) process.stdout.write(`  #${entry.index} ${entry.model} role=${entry.role ?? "none"} review=${entry.stateNotice.includes('mode="review"')}\n`);
   }
   const roleEntries = branch.filter((entry) => entry.type === "custom" && entry.customType === "orchestrator:role");
   const done = roleEntries.at(-1);
   expect("B-review-a one send-back ends with reviewRound 1 (not 3)", done?.data?.reason === "done" && done?.data?.reviewRound === 1, `reason=${done?.data?.reason} reviewRound=${done?.data?.reviewRound}`);
-  const reviewSections = run.outbound.map((entry) => entry.roleSection).filter((sectionText) => sectionText.includes("## Review context"));
-  expect("B-review-b role prompt shows Review round 1/10 and never 11/10", reviewSections.some((sectionText) => sectionText.includes("Review round 1/10")) && !reviewSections.some((sectionText) => sectionText.includes("Review round 11/10")), `sections=${JSON.stringify(reviewSections.map((s) => s.match(/Review round \d+\/\d+\./)?.[0] ?? "missing"))}`);
+  const reviewNotices = run.outbound.map((entry) => entry.stateNotice).filter((noticeText) => noticeText.includes('<orchestrator-state role="planner" mode="review">'));
+  expect("B-review-b planner tail notice shows Review round 1/10 and never 11/10", reviewNotices.some((noticeText) => noticeText.includes("Review round 1/10")) && !reviewNotices.some((noticeText) => noticeText.includes("Review round 11/10")), `notices=${JSON.stringify(reviewNotices.map((s) => s.match(/Review round \d+\/\d+/)?.[0] ?? "missing"))}`);
   const folded = run.foldOrchestratorBranch(branch);
   const banner = [...folded.cardsByEntryId.values()].find((card) => card.kind === "banner");
   expect("B-review-c banner reports 2 rounds for one send-back", banner?.reviewRound === 1, `reviewRound=${banner?.reviewRound}`);
@@ -999,7 +1138,7 @@ async function proofBGuard() {
   const branch = run.getBranch();
   if (process.env.SMOKE_DEBUG === "1") {
     process.stdout.write(`DEBUG B-guard steps=${run.stepCount()} outbound=${run.outbound.length} calls=${JSON.stringify(run.generatedCalls)}\n`);
-    for (const entry of run.outbound) process.stdout.write(`  #${entry.index} ${entry.model} role=${entry.roleSection.includes("## Your role: EXECUTOR") ? "executor" : "planner"}\n`);
+    for (const entry of run.outbound) process.stdout.write(`  #${entry.index} ${entry.model} role=${entry.role ?? "none"}\n`);
   }
   const folded = run.foldOrchestratorBranch(branch);
   const bashCall = run.generatedCalls.find((call) => call.name === "bash" && call.role === "executor");
@@ -1039,7 +1178,7 @@ async function proofBConfig() {
   const store = new ConfigStore(configPath);
   const loaded = store.load();
   const backupsForField = (await import("node:fs")).readdirSync(agentDir).filter((name) => name.includes(".corrupt-"));
-  expect("B-config-a out-of-range single field keeps routes and creates no backup", loaded.config.planner.provider === "openai" && loaded.config.planner.model === "local-planner" && loaded.config.executor.provider === "anthropic" && loaded.config.executor.model === "local-executor" && loaded.config.executorStepCap === 30 && backupsForField.length === 0, `planner=${JSON.stringify(loaded.config.planner)} executor=${JSON.stringify(loaded.config.executor)} cap=${loaded.config.executorStepCap} backups=${backupsForField.length}`);
+  expect("B-config-a out-of-range single field keeps routes and creates no backup", loaded.config.planner.provider === "openai" && loaded.config.planner.model === "local-planner" && loaded.config.executor.provider === "anthropic" && loaded.config.executor.model === "local-executor" && loaded.config.executorStepCap === 0 && backupsForField.length === 0, `planner=${JSON.stringify(loaded.config.planner)} executor=${JSON.stringify(loaded.config.executor)} cap=${loaded.config.executorStepCap} backups=${backupsForField.length}`);
   expect("B-config-b out-of-range single field emits exactly one warning", typeof loaded.warning === "string" && loaded.warning.includes("executorStepCap"), `warning=${JSON.stringify(loaded.warning ?? null)}`);
 
   const runtime = createSessionRuntime({ configStore: store });
@@ -1112,7 +1251,7 @@ function writeStubProvider() {
 
 const PYTHON_PTY = String.raw`
 import os, pty, subprocess, select, struct, fcntl, termios, time, json, signal, sys, re
-agent_dir, mode, stub_ext, node_bin, pi_cli, ext_dir = sys.argv[1:7]
+agent_dir, mode, stub_ext, node_bin, pi_cli, ext_dir, allow_no_session = sys.argv[1:8]
 with open(os.path.join(agent_dir, "settings.json"), "w") as handle:
     json.dump({"tuiMode": mode, "quietStartup": True}, handle)
 steps = {"steps": [
@@ -1129,8 +1268,10 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
 env = os.environ.copy()
 env["PI_CODING_AGENT_DIR"] = agent_dir
 env["TERM"] = "xterm-256color"
+agent_cmd = [node_bin, pi_cli, "-e", stub_ext, "-e", ext_dir]
+if allow_no_session == "1": agent_cmd.append("--no-session")
 process = subprocess.Popen(
-    [node_bin, pi_cli, "-e", stub_ext, "-e", ext_dir, "--no-session"],
+    agent_cmd,
     stdin=slave, stdout=slave, stderr=slave, cwd=agent_dir, env=env, close_fds=True)
 os.close(slave)
 output = bytearray()
@@ -1221,7 +1362,7 @@ print("SMOKE_RESULT:" + json.dumps(result))
 `;
 
 function ptyRun(mode, agentDir, stubPath) {
-  const result = spawnSync("python3", ["-c", PYTHON_PTY, agentDir, mode, stubPath, PI, PI_ENTRY, EXT_DIR], {
+  const result = spawnSync("python3", ["-c", PYTHON_PTY, agentDir, mode, stubPath, PI, DURABLE_HOST ? DURABLE_ENTRY : PI_ENTRY, EXT_DIR, DURABLE_HOST ? "0" : "1"], {
     encoding: "utf8",
     timeout: 60_000,
     env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
@@ -1285,7 +1426,16 @@ async function main() {
   if (should("ask")) await proofBAsk();
   if (should("guard")) await proofBGuard();
   if (should("config")) await proofBConfig();
-  if (should("C")) await proofC();
+  if (should("C")) {
+    // The Proof C stub provider imports stream classes from the upstream
+    // pi-ai dist and registers them via registerProvider; that path is not
+    // verified under the durable host (design C-04 / C-10), so it is skipped.
+    if (DURABLE_HOST) {
+      process.stdout.write("SKIP  Proof C interactive PTY (stub provider is not verified under the durable host)\n");
+    } else {
+      await proofC();
+    }
+  }
 
   section("Summary");
   const failed = checks.filter((check) => !check.ok);
@@ -1294,7 +1444,13 @@ async function main() {
   process.exit(failed.length === 0 ? 0 : 1);
 }
 
-main().catch((error) => {
-  process.stdout.write(`SMOKE HARNESS ERROR: ${error?.stack ?? String(error)}\n`);
-  process.exit(1);
-});
+// Run the proof suite only when executed directly (node test/smoke/smoke.mjs);
+// imported as a module (durable-e2e.mjs reuses the helpers) nothing runs.
+const DIRECT_RUN =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (DIRECT_RUN) {
+  main().catch((error) => {
+    process.stdout.write(`SMOKE HARNESS ERROR: ${error?.stack ?? String(error)}\n`);
+    process.exit(1);
+  });
+}

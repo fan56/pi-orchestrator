@@ -29,6 +29,8 @@ import { Box, Container } from "@earendil-works/pi-tui";
 import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
 
 import { createOrchestratorExtension } from "../../index.ts";
+import { staticOrchestratorPrompt } from "../../src/core/prompts.ts";
+import { rolePromptOf, tailStateOf } from "./tail-state-helpers.ts";
 // @ts-ignore pure ESM helper, no declaration file needed at runtime
 import { resolveHostPkgDir } from "../../scripts/host-resolver.mjs";
 import { foldOrchestratorBranch, isExecutorFailure } from "../../src/core/fold.ts";
@@ -185,14 +187,12 @@ async function handoff(
   return result;
 }
 
+/**
+ * Observe the live WP-13a tail `<orchestrator-state>` notice (the review
+ * round lives there; the system section is the byte-invariant static prompt).
+ */
 async function rolePrompt(harness: MockPiHarness): Promise<string> {
-  const messages = await harness.emitContextWithSystem([
-    { role: "system", content: "base", sections: {}, timestamp: 0 },
-    { role: "user", content: "probe", timestamp: 1 },
-  ]);
-  const sections = (messages[0] as { sections?: Record<string, unknown> } | undefined)?.sections;
-  const value = sections?.orchestrator_role;
-  return typeof value === "string" ? value : "";
+  return await tailStateOf(harness);
 }
 
 // ---------------------------------------------------------------------------
@@ -361,6 +361,7 @@ test("maxReviewRounds 2 shows Review round 1/2, never 3/2, after one send-back",
     await handoff(harness, PLAN, "Fix it.", "send-back-1");
     await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
 
+    assert.equal(await rolePromptOf(harness), staticOrchestratorPrompt(), "the system section is the static prompt");
     const prompt = await rolePrompt(harness);
     assert.match(prompt, /Review round 1\/2/);
     assert.doesNotMatch(prompt, /Review round 3\/2/);

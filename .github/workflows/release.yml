@@ -22,7 +22,10 @@ permissions:
   contents: read
 
 env:
-  PI_HOST_VERSION: "1.7.0"
+  # Release gates run against the oldest supported host (peer range >=1.8.0).
+  # 1.8.0 is the first host that exports parseSkillBlock, which src/ now
+  # statically imports.
+  PI_HOST_VERSION: "1.8.0"
 
 jobs:
   publish:

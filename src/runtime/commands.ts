@@ -21,8 +21,11 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { RouteConfig, RoleEntryData } from "../core/types.ts";
 import { ENTRY_ROLE } from "../core/types.ts";
 import { validateEffectiveConfig, VIRTUAL_MODEL_ID, VIRTUAL_PROVIDER } from "../core/config-model.ts";
+import { effectivePlannerExtraTools } from "../core/policy.ts";
 import type { DecisionStats } from "../core/decision/caller.ts";
+import { styleFromAskStyle } from "../core/decision-style.ts";
 import type { SessionRuntime } from "./session-runtime.ts";
+import { isDurableHost, reviewContinuationBudget } from "./continuation-budget.ts";
 import {
   switchToPhysicalFallback,
   switchToVirtualModel,
@@ -131,6 +134,26 @@ function decisionStatusLine(stats: DecisionStats | undefined): string {
   return `decision: ${stats.calls} calls (${ok} ok, ${stats.failures} failed, ${stats.skipped} skipped) · classify ${sites.classify} / review ${sites.review} / goal ${sites.goal}`;
 }
 
+/**
+ * WP-15 status value for `Decision style:`. The session's first-ask result
+ * (`runtime.decisionStyle`, sync-v2 §4.8) wins over the configured `askStyle`;
+ * an unanswered degrade (cancelled / timed-out panel, no UI) reads as
+ * "not answered (no more asks this session)", distinct from an explicit empty
+ * selection's `none`. Without either, the next first handoff asks once.
+ */
+function decisionStyleStatusValue(runtime: SessionRuntime, askStyle: string): string {
+  const session = runtime.decisionStyle;
+  if (session !== null) {
+    if (!session.answered) {
+      return "not answered (no more asks this session)";
+    }
+    return session.categories.length > 0 ? session.categories.join(", ") : "none";
+  }
+  const configured = styleFromAskStyle(askStyle);
+  if (configured === undefined) return "not set (asks once)";
+  return configured.categories.length > 0 ? configured.categories.join(", ") : "none";
+}
+
 function statusText(pi: ExtensionAPI, runtime: SessionRuntime, ctx: ExtensionContext, stats?: DecisionStats): string {
   const state = runtime.getState();
   const config = runtime.getEffectiveConfig(ctx.cwd);
@@ -162,6 +185,35 @@ function statusText(pi: ExtensionAPI, runtime: SessionRuntime, ctx: ExtensionCon
     showCacheMissNoticesEnabled(pi)
       ? "Cache-miss notices are enabled; you can turn them off in /settings."
       : "Model switches may show cache-miss notices; they can be turned off in /settings.",
+  );
+  // Host-dependent tail (C-11): observed values only, never guessed from the
+  // host name (`isDurableHost` reads the env fresh on every call).
+  const durable = isDurableHost(process.env);
+  if (durable) {
+    lines.push("Host: pi-durable-tui");
+  }
+  lines.push(
+    runtime.toolRendererEngaged
+      ? "Tool folding: engaged"
+      : "Tool folding: not engaged (host renders tool rows)",
+  );
+  const continuationBudget = reviewContinuationBudget({
+    used: runtime.chainContinues,
+    queuedInputs: runtime.queuedInputsInChain,
+    durable,
+  });
+  if (continuationBudget !== Number.POSITIVE_INFINITY) {
+    lines.push(`Continuations: ${runtime.chainContinues}/${continuationBudget}`);
+  }
+  // WP-15: decision-style gate and the effective planner extra tools. The
+  // C-11 host-dependent tail above is untouched; these two lines append after
+  // it and read only plain runtime/config fields, so non-TUI modes are safe.
+  lines.push(`Decision style: ${decisionStyleStatusValue(runtime, config.askStyle)}`);
+  const extraTools = effectivePlannerExtraTools(config.plannerExtraTools);
+  lines.push(
+    extraTools.length > 0
+      ? `Planner extra tools: ${extraTools.join(", ")}`
+      : "Planner extra tools: none",
   );
   return lines.join("\n");
 }
@@ -290,6 +342,9 @@ export function registerOrchestratorCommands(
       };
       pi.appendEntry(ENTRY_ROLE, entry);
       runtime.applyCommittedEntry(ctx.sessionManager.getBranch().at(-1));
+      // WP-13b (M8): the immediate off is one of the four unified off
+      // landing points; clear every session-scoped feature field.
+      runtime.resetSessionScopedState();
       await switchToPhysicalFallback(pi, runtime, ctx);
       runtime.setHiddenThinkingActive(ctx.ui, false);
       runtime.requestRender();

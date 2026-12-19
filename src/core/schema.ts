@@ -86,6 +86,17 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+/** Strict string-list guard: every element must be a string. */
+function asStringList(value: unknown): readonly string[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") return null;
+    out.push(item);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Enum membership guards
 // ---------------------------------------------------------------------------
@@ -579,6 +590,8 @@ export const DEFAULT_ORCHESTRATOR_CONFIG: OrchestratorConfigFile = {
   executorStepCap: EXECUTOR_STEP_CAP.default,
   toolFailThreshold: TOOL_FAIL_THRESHOLD.default,
   maxReviewRounds: MAX_REVIEW_ROUNDS.default,
+  askStyle: "",
+  plannerExtraTools: [],
   workspaces: {},
   combos: {},
   quotaEnabled: false,
@@ -669,6 +682,17 @@ export function asWorkspaceOverride(value: unknown): WorkspaceOverride | null {
     if (!isInRange(maxReviewRounds, MAX_REVIEW_ROUNDS.min, MAX_REVIEW_ROUNDS.max)) return null;
     out = { ...out, maxReviewRounds };
   }
+  const askStyle = read(value, "askStyle");
+  if (askStyle !== undefined) {
+    if (typeof askStyle !== "string") return null;
+    out = { ...out, askStyle };
+  }
+  const plannerExtraToolsRaw = read(value, "plannerExtraTools");
+  if (plannerExtraToolsRaw !== undefined) {
+    const plannerExtraTools = asStringList(plannerExtraToolsRaw);
+    if (plannerExtraTools === null) return null;
+    out = { ...out, plannerExtraTools };
+  }
   return out;
 }
 
@@ -692,6 +716,17 @@ export function parseOrchestratorConfigFile(value: unknown): OrchestratorConfigF
     }
     const maxReviewRounds = read(value, "maxReviewRounds");
     if (!isInRange(maxReviewRounds, MAX_REVIEW_ROUNDS.min, MAX_REVIEW_ROUNDS.max)) return null;
+    // WP-06 leaves: absent on pre-WP-06 files (defaults apply), present-but-
+    // illegal rejects the whole file (strict guard contract).
+    const askStyleRaw = read(value, "askStyle");
+    if (askStyleRaw !== undefined && typeof askStyleRaw !== "string") return null;
+    const plannerExtraToolsRaw = read(value, "plannerExtraTools");
+    let plannerExtraTools: readonly string[] = [];
+    if (plannerExtraToolsRaw !== undefined) {
+      const parsed = asStringList(plannerExtraToolsRaw);
+      if (parsed === null) return null;
+      plannerExtraTools = parsed;
+    }
     const workspacesRaw = read(value, "workspaces");
     if (!isRecord(workspacesRaw)) return null;
     const workspaces: Record<string, WorkspaceOverride> = {};
@@ -772,6 +807,8 @@ export function parseOrchestratorConfigFile(value: unknown): OrchestratorConfigF
       executorStepCap,
       toolFailThreshold,
       maxReviewRounds,
+      askStyle: askStyleRaw === undefined ? "" : askStyleRaw,
+      plannerExtraTools,
       workspaces,
       combos,
       quotaEnabled,
@@ -811,6 +848,8 @@ export function normalizeOrchestratorConfigFile(value: unknown): OrchestratorCon
   const executorStepCapRaw = read(value, "executorStepCap");
   const toolFailThresholdRaw = read(value, "toolFailThreshold");
   const maxReviewRoundsRaw = read(value, "maxReviewRounds");
+  const askStyleRaw = read(value, "askStyle");
+  const plannerExtraTools = asStringList(read(value, "plannerExtraTools")) ?? [];
   const workspacesRaw = read(value, "workspaces");
   const workspaces: Record<string, WorkspaceOverride> = {};
   if (isRecord(workspacesRaw)) {
@@ -855,6 +894,8 @@ export function normalizeOrchestratorConfigFile(value: unknown): OrchestratorCon
     maxReviewRounds: isInRange(maxReviewRoundsRaw, MAX_REVIEW_ROUNDS.min, MAX_REVIEW_ROUNDS.max)
       ? maxReviewRoundsRaw
       : MAX_REVIEW_ROUNDS.default,
+    askStyle: typeof askStyleRaw === "string" ? askStyleRaw : "",
+    plannerExtraTools,
     workspaces,
     combos: combos ?? {},
     quotaEnabled: quotaRaw === true,

@@ -218,6 +218,7 @@ export function shouldFoldToolCall(runtime: SessionRuntime, toolName: string): b
 export function createToolRendererResolver(runtime: SessionRuntime): ToolRendererResolver {
   return (toolName, next): ToolRenderers | undefined => {
     if (!shouldFoldToolCall(runtime, toolName)) return next();
+    runtime.toolRendererEngaged = true; // C-11 status observation (F8)
 
     // Capture the remaining renderers once; they are the native appearance we
     // restore inside our single shell for non-muted calls.

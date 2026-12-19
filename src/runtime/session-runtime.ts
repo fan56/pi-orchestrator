@@ -39,7 +39,11 @@ import type {
   PhaseAskBatch,
   RouteConfig,
 } from "../core/types.ts";
+import type { DecisionStyle } from "../core/decision-style.ts";
+import { settleTaskRun, taskResultsOf } from "../core/task-ledger.ts";
+import type { TaskRunState } from "../core/task-types.ts";
 import { ConfigStore } from "../infra/config-store.ts";
+import { writeTaskResults } from "../infra/plan-artifacts.ts";
 
 // ---------------------------------------------------------------------------
 // Public contracts
@@ -142,6 +146,27 @@ function matchesStaged(entry: unknown, staged: BoundaryTransitionDraft): boolean
 // Runtime
 // ---------------------------------------------------------------------------
 
+/**
+ * One busy-time user input observed inside an active run chain (design §2).
+ * `at` is the observation timestamp; `source` mirrors the host's `InputSource`
+ * (declared locally so this module stays free of host type imports).
+ */
+export interface RunInputRecord {
+  readonly text: string;
+  readonly source: "interactive" | "rpc" | "extension";
+  readonly at: number;
+  /**
+   * R-2 de-dup: the input arrived while the final review was running, so the
+   * budget-spent done boundary already reported it via the late-input
+   * warning — the record is dropped from the notice queue there and
+   * `agent_settled`'s rule 6a notice must not repeat it.
+   */
+  readonly duringFinalReview?: boolean;
+}
+
+/** C-05d (§2): bound of the undelivered-input queue; beyond it the oldest is dropped. */
+export const MAX_UNDELIVERED_RUN_INPUTS = 5;
+
 export class SessionRuntime {
   // Lifecycle flags (P0-1 / P0-3 / P0-2 / P1-5 / P2-5).
   hydrated = false;
@@ -168,6 +193,15 @@ export class SessionRuntime {
   decisionClassifyNotice: string | null = null;
   /** Decision-layer goal hint for the current user turn; same lifecycle. */
   decisionGoalHint: string | null = null;
+  /**
+   * WP-14c / R3 relevance guard: the skill name of the `/skill:<name>` gesture
+   * seen in the LAST idle `input` event. The host expands the gesture only
+   * AFTER that event, so the pre-expansion text is the only proof that a
+   * prompt's skill block came from a real gesture rather than hand-pasted
+   * text. One-shot: consumed by the slash-direct branch, overwritten by the
+   * next idle input, cleared by `resetSessionScopedState()`.
+   */
+  pendingSlashSkillName: string | null = null;
   /** Message ids already classified, so the host re-presenting a prompt never re-bills. */
   classifiedMessageIds: Map<string, DecisionSite> = new Map<string, DecisionSite>();
   /** Message ids already goal-checked (same dedup, goal site). */
@@ -176,10 +210,88 @@ export class SessionRuntime {
   ownedTools: Set<string> = new Set<string>();
   extensionSourcePath: string | null;
   isRunning = false;
+  // -- Run-chain tracking (dual-host, design §2) -----------------------------
+  // Instance-level only: never persisted, so a restart starts with a clean
+  // slate (the host's own continuation counters are process-local too).
+  /** A run chain is in progress: first `before_agent_start`/`agent_start` until `agent_settled`. */
+  chainActive = false;
+  /** This run segment already ran its full start handling (start path or compensation). */
+  runStarted = false;
+  /**
+   * Busy-time user inputs inside the chain that have not reached a request
+   * context yet (v4.1, C-05d §2): bounded queue, oldest dropped beyond
+   * `MAX_UNDELIVERED_RUN_INPUTS`. It drives NO entry write (C-05c: busy-time
+   * inputs keep the current role on both hosts) and no longer participates in
+   * the budget either (rule 6b: hooks refunds `queuedInputsInChain` when an
+   * input is confirmed inside a context). Its only consumer is the chain-end
+   * "not processed" notice (§3.1 rule 6a). Cleared entry by entry when an
+   * input appears in a request context (`inputReachedContext`), wholesale at
+   * the `before_agent_start` entry, at `agent_settled` (after the notice), at
+   * a prepare-failed `agent_end` (F-3), at the next idle input and on the
+   * session lifecycle events.
+   */
+  undeliveredRunInputs: RunInputRecord[] = [];
+  /**
+   * F-3 (v4): whether this run segment reached `agent_start`. Set by every
+   * `ensureRunStarted` call (the `agent_start` listener being the ordinary
+   * one). An `agent_end` without it means `_prepareRun()` threw after
+   * `before_agent_start`, so no `agent_settled` follows and the chain, a
+   * leftover input marker and the chain counters are closed right there.
+   */
+  segmentAnnounced = false;
+  /** A user-turn transition ran since the last settle (read by WP-14a Stop recovery). */
+  userTurnInRun = false;
+  /** Continuations the orchestrator returned within this chain (F1 / F11). */
+  chainContinues = 0;
+  /** Busy-time user inputs observed within this chain (each may cost one host continuation). */
+  queuedInputsInChain = 0;
+  /** The current review is the final one; handoff is closed (F1 / F11). */
+  finalReview = false;
+  /** Observation: the host called the tool-renderer resolver at least once (F8). */
+  toolRendererEngaged = false;
   /** Instance-level cache key for component width caches (bumped on change). */
   cardRevision = 0;
+  // -- Feature-line session-scoped fields (sync-v2 §4.9) ---------------------
+  /**
+   * Task-run state consumed by the task tools; `null` = no active task run.
+   * Cleared on the session lifecycle events via `resetFeatureFields()`.
+   */
+  taskRun: TaskRunState | null = null;
+  /**
+   * Decision style captured by the first-ask flow; `null` = the ask has not
+   * happened yet. Cleared on the session lifecycle events via
+   * `resetFeatureFields()`.
+   */
+  decisionStyle: DecisionStyle | null = null;
+  /**
+   * Staged abort-resume handoff (sync-v2 §4.9): the role the loop should
+   * resume into after an aborted run. The required state is read from the
+   * fold, never copied. Declared by WP-13a; written and consumed by WP-14a
+   * (Stop recovery), cleared by WP-13b's `resetSessionScopedState()`.
+   */
+  pendingAbortResume: { readonly kind: "executor" | "planner-review" } | null = null;
+  /**
+   * A resume/continuation segment is pending (sync-v2 §4.9). Declared by
+   * WP-13a; written and consumed by WP-14a, cleared by WP-13b's
+   * `resetSessionScopedState()`.
+   */
+  resumePending = false;
+  /**
+   * Out-of-scope writes recorded by the task tools (sync-v2 §4.9). Declared
+   * by WP-13a; produced by the task tools and surfaced to the Planner by
+   * WP-14a, cleared by WP-13b's `resetSessionScopedState()`.
+   */
+  scopeViolations: readonly { readonly taskId: string; readonly path: string }[] = [];
 
   readonly configStore: ConfigStore;
+
+  /** C-05d (§2): bounded push — more than `MAX_UNDELIVERED_RUN_INPUTS` drops the oldest. */
+  recordRunInput(record: RunInputRecord): void {
+    this.undeliveredRunInputs.push(record);
+    while (this.undeliveredRunInputs.length > MAX_UNDELIVERED_RUN_INPUTS) {
+      this.undeliveredRunInputs.shift();
+    }
+  }
 
   private readonly ws: FoldWorkspace = createFoldWorkspace();
   private readonly appliedEntryIds: Set<string> = new Set<string>();
@@ -195,6 +307,97 @@ export class SessionRuntime {
   constructor(options: SessionRuntimeOptions = {}) {
     this.configStore = options.configStore ?? new ConfigStore();
     this.extensionSourcePath = options.extensionSourcePath ?? null;
+  }
+
+  /**
+   * Unified clear for all run-chain tracking fields (design §2). Called from
+   * the session lifecycle events (`session_start` / `session_tree` /
+   * `session_shutdown`): a new session tree must not inherit chain state from
+   * the old one. `agent_settled` deliberately does NOT go through here — the
+   * `toolRendererEngaged` observation must survive until the session ends, so
+   * it clears the rest field by field.
+   */
+  resetRunTracking(): void {
+    this.chainActive = false;
+    this.runStarted = false;
+    this.undeliveredRunInputs = [];
+    this.segmentAnnounced = false;
+    this.userTurnInRun = false;
+    this.chainContinues = 0;
+    this.queuedInputsInChain = 0;
+    this.finalReview = false;
+    this.toolRendererEngaged = false;
+  }
+
+  /**
+   * WP-13b (M8): unified clear of every session-scoped feature field.
+   * Called by ALL FOUR off landing points (`commands.ts` immediate off and
+   * the `pendingOff` branches in `turn_end` / `before_agent_start` /
+   * `agent_settled`) so a streaming off clears the same fields as an
+   * immediate one, and — via `resetFeatureFields()` — by the session
+   * lifecycle events alongside the compat line's `resetRunTracking()`.
+   * `classifiedMessageIds` / `goalAskedMessageIds` are deliberately NOT
+   * cleared: the de-dup markers must survive an off so a re-presented
+   * prompt is never re-billed (sync-v2 §4.9).
+   */
+  resetSessionScopedState(): void {
+    this.taskRun = null;
+    this.decisionStyle = null;
+    this.pendingAbortResume = null;
+    this.resumePending = false;
+    this.scopeViolations = [];
+    // WP-14a (B-2 follow-up): the decision hint slots must not survive an
+    // off — the other work package makes them phase-persistent while a phase
+    // is live, so a stale hint leaking past the off landing point would
+    // surface in a later phase's tail. Same for the slash-gesture marker.
+    this.decisionReviewHint = null;
+    this.decisionClassifyNotice = null;
+    this.decisionGoalHint = null;
+    this.pendingSlashSkillName = null;
+  }
+
+  /**
+   * Clear the feature-line session-scoped fields (`taskRun` /
+   * `decisionStyle`). Called from the same session lifecycle events as
+   * `resetRunTracking()` (`session_start` / `session_tree` /
+   * `session_shutdown`); kept separate so the compatibility line's
+   * run-tracking reset keeps its own semantics. WP-13b: delegates to
+   * `resetSessionScopedState()` so lifecycle events clear the full set.
+   */
+  resetFeatureFields(): void {
+    this.resetSessionScopedState();
+  }
+
+  /**
+   * WP-14a: close the round's task ledger — settle the open task run and
+   * persist `results-<round>.json` (best-effort; a failed write never
+   * throws). Called from BOTH review entry points in hooks.ts (the stable
+   * `turn_end` boundary and the `agent_before_settle` executor branch) AFTER
+   * the boundary entries are determined. The run itself is NOT cleared here:
+   * only `done` and `off` clear `runtime.taskRun`, so the planner's review
+   * tail keeps rendering the settled `<task_results>` ledger.
+   */
+  settleTaskRunLedger(sessionId: string): void {
+    const run = this.taskRun;
+    if (run === null) return;
+    this.taskRun = settleTaskRun(run, Date.now());
+    writeTaskResults(sessionId, this.taskRun.round, taskResultsOf(this.taskRun));
+  }
+
+  /**
+   * WP-13b (H3): true only when the user explicitly closed an ACTIVE
+   * orchestration with off. The fold's INITIAL state also carries
+   * `reason: "off"` (`createInitialState()`), so
+   * `role === null && reason === "off"` alone would misjudge a fresh or
+   * never-activated session as closed and wrongly suppress auto-activation.
+   * The discriminator is `prev`: every off entry the runtime writes records
+   * the role it closed (non-null — off entries are only written while a
+   * role is active), while the initial state and every activate entry
+   * carry `prev === null`.
+   */
+  userClosed(): boolean {
+    const state = this.getState();
+    return state.role === null && state.reason === "off" && state.prev !== null;
   }
 
   // -------------------------------------------------------------------------
@@ -448,6 +651,10 @@ export class SessionRuntime {
     const time = parseEntryTimestamp(entry);
     let applied = false;
     if (isRoleEntry(entry)) {
+      // WP-14a: a landing role entry ends the resume display — the tail's
+      // `resume` flag is cleared exactly once per resume segment, at the next
+      // role entry write (user turn, handoff, review transition, done, off).
+      this.resumePending = false;
       const data = asRecord(read(record, "data"));
       const parsed = data === null ? null : parseRoleEntryData(data);
       if (parsed !== null) {

@@ -86,6 +86,10 @@ export interface DraftValues {
   readonly executorStepCap: number;
   readonly toolFailThreshold: number;
   readonly maxReviewRounds: number;
+  /** '' = not set (ask once before the first handoff); "none" = agent decides. */
+  readonly askStyle: string;
+  /** Extra planner tools appended to the built-in list; [] = none. */
+  readonly plannerExtraTools: readonly string[];
   /** Dock quota chip master switch (global-only). */
   readonly quotaEnabled: boolean;
   /** ADR-0005: mute native assistant bodies while orchestration is active (global-only). */
@@ -113,6 +117,8 @@ export interface DraftSources {
   readonly executorStepCap: ConfigFieldSource;
   readonly toolFailThreshold: ConfigFieldSource;
   readonly maxReviewRounds: ConfigFieldSource;
+  readonly askStyle: ConfigFieldSource;
+  readonly plannerExtraTools: ConfigFieldSource;
   /** The 0.2.0 keys are global-layer only; source is always global/default. */
   readonly quotaEnabled: ConfigFieldSource;
   readonly muteIntermediateText: ConfigFieldSource;
@@ -169,6 +175,8 @@ const DEFAULT_VALUES: DraftValues = {
   executorStepCap: EXECUTOR_STEP_CAP.default,
   toolFailThreshold: TOOL_FAIL_THRESHOLD.default,
   maxReviewRounds: MAX_REVIEW_ROUNDS.default,
+  askStyle: "",
+  plannerExtraTools: [],
   quotaEnabled: false,
   muteIntermediateText: true,
   decisionEnabled: false,
@@ -239,6 +247,8 @@ function valuesOf(config: {
   executorStepCap: number;
   toolFailThreshold: number;
   maxReviewRounds: number;
+  askStyle: string;
+  plannerExtraTools: readonly string[];
   quotaEnabled: boolean;
   muteIntermediateText: boolean;
   decisionEnabled: boolean;
@@ -260,6 +270,8 @@ function valuesOf(config: {
     executorStepCap: config.executorStepCap,
     toolFailThreshold: config.toolFailThreshold,
     maxReviewRounds: config.maxReviewRounds,
+    askStyle: config.askStyle,
+    plannerExtraTools: config.plannerExtraTools,
     quotaEnabled: config.quotaEnabled,
     muteIntermediateText: config.muteIntermediateText,
     decisionEnabled: config.decisionEnabled,
@@ -310,6 +322,31 @@ function decisionValuesOf(file: OrchestratorConfigFile): Pick<
 function sourceOf(globalValue: unknown, overrideValue: unknown, defaultValue: unknown): ConfigFieldSource {
   if (overrideValue !== undefined) return "workspace";
   return globalValue === defaultValue ? "default" : "global";
+}
+
+/**
+ * `sourceOf` for the askStyle leaf: a workspace key whose value is empty or
+ * whitespace-only behaves as unconfigured (same trim semantics as
+ * `styleFromAskStyle` / `resolveEffectiveConfig`), so it must not be labelled
+ * as a workspace override.
+ */
+function askStyleSource(globalValue: unknown, overrideValue: unknown, defaultValue: unknown): ConfigFieldSource {
+  if (typeof overrideValue === "string" && overrideValue.trim() !== "") return "workspace";
+  return globalValue === defaultValue ? "default" : "global";
+}
+
+/** Element-wise string-list equality (reference-independent, `[]` == `[]`). */
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+/** `sourceOf` for a string-list leaf: identity compare cannot see `[]` == `[]`. */
+function stringListSource(
+  globalValue: readonly string[] | undefined,
+  overrideValue: readonly string[] | undefined,
+): ConfigFieldSource {
+  if (overrideValue !== undefined) return "workspace";
+  return sameStringList(globalValue ?? [], DEFAULT_VALUES.plannerExtraTools) ? "default" : "global";
 }
 
 /** Sources of the 0.2.0 global-only leaves (never workspace-overridden). */
@@ -375,6 +412,8 @@ function globalSources(file: OrchestratorConfigFile): DraftSources {
     executorStepCap: sourceOf(file.executorStepCap, undefined, DEFAULT_VALUES.executorStepCap),
     toolFailThreshold: sourceOf(file.toolFailThreshold, undefined, DEFAULT_VALUES.toolFailThreshold),
     maxReviewRounds: sourceOf(file.maxReviewRounds, undefined, DEFAULT_VALUES.maxReviewRounds),
+    askStyle: sourceOf(file.askStyle ?? "", undefined, DEFAULT_VALUES.askStyle),
+    plannerExtraTools: stringListSource(file.plannerExtraTools, undefined),
     ...decisionSourcesOf(file),
   };
 }
@@ -425,6 +464,8 @@ function workspaceSources(
       override?.maxReviewRounds,
       DEFAULT_VALUES.maxReviewRounds,
     ),
+    askStyle: askStyleSource(file.askStyle ?? "", override?.askStyle, DEFAULT_VALUES.askStyle),
+    plannerExtraTools: stringListSource(file.plannerExtraTools, override?.plannerExtraTools),
     // The 0.2.0 keys are global-only: workspace scope still shows the
     // global layer's values/sources.
     ...decisionSourcesOf(file),
@@ -599,6 +640,8 @@ interface MutablePatch {
   executorStepCap?: number | null;
   toolFailThreshold?: number | null;
   maxReviewRounds?: number | null;
+  askStyle?: string | null;
+  plannerExtraTools?: readonly string[] | null;
   quotaEnabled?: boolean | null;
   muteIntermediateText?: boolean | null;
   decisionEnabled?: boolean | null;
@@ -662,6 +705,19 @@ export function draftToPatch(draft: ConfigDraft, scope: ConfigDraftScope): Confi
     if (value !== baseline[field]) {
       patch[field] = value === clearTarget[field] ? null : value;
     }
+  }
+  if (values.askStyle !== baseline.askStyle) {
+    // An empty / whitespace-only value means "unconfigured": clearing the
+    // workspace field must emit `null` (revert to the inheritance target),
+    // never a redundant explicit `""` override.
+    const cleared = values.askStyle.trim() === "";
+    patch.askStyle =
+      cleared || values.askStyle === clearTarget.askStyle ? null : values.askStyle;
+  }
+  if (!sameStringList(values.plannerExtraTools, baseline.plannerExtraTools)) {
+    patch.plannerExtraTools = sameStringList(values.plannerExtraTools, clearTarget.plannerExtraTools)
+      ? null
+      : [...values.plannerExtraTools];
   }
   for (const field of DECISION_DIFF_KEYS) {
     const value = values[field];
@@ -782,6 +838,8 @@ const ROW_LABELS: readonly string[] = [
   "Review Mode",
   "Gate Threshold",
   "Log Retention d",
+  "Ask Style",
+  "Planner Extra Tools",
 ];
 
 /** Row indexes of the global-only rows (ROW_LABELS offsets). */
@@ -798,6 +856,12 @@ const ROW_TIMEOUT = 17;
 const ROW_REVIEW_MODE = 18;
 const ROW_THRESHOLD = 19;
 const ROW_RETENTION = 20;
+/** WP-06 leaf rows (both scopes editable; workspace rows inherit global). */
+const ROW_ASK_STYLE = 21;
+const ROW_PLANNER_EXTRA_TOOLS = 22;
+
+/** Editable text rows: askStyle is free text; plannerExtraTools is CSV. */
+type TextRowKey = "askStyle" | "plannerExtraTools";
 
 /** The three numeric decision rows with their bounds (left/right keys). */
 const DECISION_NUMBER_ROWS: Readonly<Record<number, { readonly key: "decisionTimeoutMs" | "decisionReviewThreshold" | "decisionLogRetentionDays"; readonly min: number; readonly max: number; readonly step: number }>> = {
@@ -822,6 +886,9 @@ const DECISION_ENUM_ROWS: Readonly<Record<number, { readonly key: "decisionBacke
   [ROW_DECISION_MODEL]: { key: "decisionModel", choices: MODEL_CHOICES },
   [ROW_REVIEW_MODE]: { key: "decisionReviewMode", choices: REVIEW_MODE_CHOICES },
 };
+
+/** Value column of the "Executor Step Cap" row: legal range plus the unlimited hint. */
+export const EXECUTOR_STEP_CAP_VALUE_HINT = `${EXECUTOR_STEP_CAP.min}-${EXECUTOR_STEP_CAP.max}, 0 = unlimited`;
 
 const NUMERIC_BOUNDS: Readonly<Record<number, { readonly min: number; readonly max: number; readonly step: number }>> = {
   3: { min: EXECUTOR_STEP_CAP.min, max: EXECUTOR_STEP_CAP.max, step: 1 },
@@ -874,7 +941,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-type OverlayMode = "list" | "model" | "effort" | "combos" | "combo-name";
+type OverlayMode = "list" | "model" | "effort" | "combos" | "combo-name" | "text-edit";
 type StatusKind = "info" | "error" | "warning" | "success";
 
 interface Status {
@@ -918,6 +985,8 @@ function createConfigComponent(
   let editingComboRole: Role = "planner";
   /** Combo-name input mode buffer ('' = not in name input). */
   let comboNameBuffer: string | undefined;
+  /** Text-row editor: which row is being edited and its working buffer. */
+  let textEdit: { readonly key: TextRowKey; buffer: string } | undefined;
   /** Model pending an Effort decision; the live route stays untouched until commit. */
   let pendingChoice: { readonly provider: string; readonly model: string } | undefined;
   let confirmDiscardEsc = false;
@@ -1044,6 +1113,7 @@ function createConfigComponent(
     modelQuery = "";
     modelCursor = 0;
     pendingChoice = undefined;
+    textEdit = undefined;
     confirmDiscardEsc = false;
     conflictPending = false;
     setStatus(`Scope: ${scopeLabel(nextScope, draft.workspaceKey)}.`);
@@ -1306,6 +1376,87 @@ function createConfigComponent(
     return lines;
   };
 
+  // -- text-row editor (askStyle / plannerExtraTools) -----------------------
+
+  /** The row's value as shown/edited: askStyle verbatim; tools as CSV. */
+  const textRowValue = (key: TextRowKey): string =>
+    key === "askStyle" ? draft.values.askStyle : draft.values.plannerExtraTools.join(", ");
+
+  const openTextEditor = (key: TextRowKey): void => {
+    textEdit = { key, buffer: textRowValue(key) };
+    mode = "text-edit";
+    status = undefined;
+    confirmDiscardEsc = false;
+    bump();
+  };
+
+  const commitTextEditor = (): void => {
+    const edit = textEdit;
+    if (edit === undefined) return;
+    if (edit.key === "askStyle") {
+      const value = edit.buffer.trim();
+      if (value !== draft.values.askStyle) {
+        draft = { ...draft, values: { ...draft.values, askStyle: value } };
+      }
+    } else {
+      const value = edit.buffer.split(",").map(part => part.trim()).filter(part => part !== "");
+      if (!sameStringList(value, draft.values.plannerExtraTools)) {
+        draft = { ...draft, values: { ...draft.values, plannerExtraTools: value } };
+      }
+    }
+    textEdit = undefined;
+    mode = "list";
+    bump();
+  };
+
+  const handleTextKey = (data: string): void => {
+    const edit = textEdit;
+    if (edit === undefined) {
+      mode = "list";
+      bump();
+      return;
+    }
+    if (matchesKey(data, Key.escape) || matchesKey(data, Key.esc)) {
+      textEdit = undefined;
+      mode = "list";
+      bump();
+      return;
+    }
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      commitTextEditor();
+      return;
+    }
+    if (matchesKey(data, Key.backspace)) {
+      textEdit = { ...edit, buffer: edit.buffer.slice(0, -1) };
+      bump();
+      return;
+    }
+    const text = printableKey(data);
+    if (text !== undefined && edit.buffer.length < 200) {
+      textEdit = { ...edit, buffer: `${edit.buffer}${text}`.slice(0, 200) };
+      bump();
+    }
+  };
+
+  const renderTextLines = (width: number): string[] => {
+    const edit = textEdit;
+    if (edit === undefined) return renderListLines(width);
+    const w = finiteWidth(width);
+    const lines: string[] = [];
+    const row = (text: string, style: SemanticStyle): string =>
+      clipAndColor(` ${text}`, w, clipped => style(theme, clipped));
+    const title = edit.key === "askStyle" ? "Edit Ask Style" : "Edit Planner Extra Tools";
+    const hint = edit.key === "askStyle"
+      ? 'Empty = not set — ask once; "none" = agent decides.'
+      : "Comma-separated tool names; empty = none.";
+    lines.push(row(title, titleStyle));
+    lines.push(row(hint, dimStyle));
+    lines.push(row("─".repeat(Math.max(0, w - 2)), separatorStyle));
+    lines.push(row(`> ${edit.buffer}_`, selectedStyle));
+    lines.push(row("Enter: commit   Esc: cancel", dimStyle));
+    return lines;
+  };
+
   const reloadDraft = (): void => {
     const loaded = store.load();
     baseFile = loaded.config;
@@ -1473,6 +1624,10 @@ function createConfigComponent(
         comboCursor = 0;
         status = undefined;
         confirmDiscardEsc = false;
+      } else if (cursor === ROW_ASK_STYLE) {
+        openTextEditor("askStyle");
+      } else if (cursor === ROW_PLANNER_EXTRA_TOOLS) {
+        openTextEditor("plannerExtraTools");
       } else {
         const decisionToggle = DECISION_TOGGLE_ROWS[cursor];
         if (decisionToggle !== undefined) toggleDecision(decisionToggle);
@@ -1583,7 +1738,7 @@ function createConfigComponent(
         case 0: return scopeLabel(draft.scope, draft.workspaceKey);
         case 1: return formatRoute(values.planner);
         case 2: return formatRoute(values.executor);
-        case 3: return `${values.executorStepCap}  (${EXECUTOR_STEP_CAP.min}-${EXECUTOR_STEP_CAP.max})`;
+        case 3: return `${values.executorStepCap}  (${EXECUTOR_STEP_CAP_VALUE_HINT})`;
         case 4: return `${values.toolFailThreshold}  (${TOOL_FAIL_THRESHOLD.min}-${TOOL_FAIL_THRESHOLD.max})`;
         case 5: return `${values.maxReviewRounds}  (${MAX_REVIEW_ROUNDS.min}-${MAX_REVIEW_ROUNDS.max})`;
         case 6: return values.enabled ? "On" : "Off";
@@ -1601,6 +1756,10 @@ function createConfigComponent(
         case ROW_REVIEW_MODE: return values.decisionReviewMode === "gate" ? "gate (auto-accept)" : "hint (advisory)";
         case ROW_THRESHOLD: return values.decisionReviewThreshold.toFixed(2);
         case ROW_RETENTION: return `${values.decisionLogRetentionDays}  (${DECISION_LOG_RETENTION_DAYS.min}-${DECISION_LOG_RETENTION_DAYS.max})`;
+        case ROW_ASK_STYLE:
+          return values.askStyle === "" ? 'Not set — ask once; "none" = agent decides' : values.askStyle;
+        case ROW_PLANNER_EXTRA_TOOLS:
+          return values.plannerExtraTools.length === 0 ? "(none)" : values.plannerExtraTools.join(", ");
         default: return "";
       }
     };
@@ -1625,6 +1784,8 @@ function createConfigComponent(
         case ROW_REVIEW_MODE: return sources.decisionReviewMode;
         case ROW_THRESHOLD: return sources.decisionReviewThreshold;
         case ROW_RETENTION: return sources.decisionLogRetentionDays;
+        case ROW_ASK_STYLE: return sources.askStyle;
+        case ROW_PLANNER_EXTRA_TOOLS: return sources.plannerExtraTools;
         default: return "";
       }
     };
@@ -1729,7 +1890,7 @@ function createConfigComponent(
     focused: false,
     render: (width: number): string[] => {
       const w = finiteWidth(width);
-      const key = `${w}|${viewRevision}|${cursorPath()}|${mode}|${editingCombo}|${comboNameBuffer ?? ""}`;
+      const key = `${w}|${viewRevision}|${cursorPath()}|${mode}|${editingCombo}|${comboNameBuffer ?? ""}|${textEdit?.key ?? ""}|${textEdit?.buffer ?? ""}`;
       if (cacheKey === key) return cachedLines;
       const lines =
         mode === "model"
@@ -1740,18 +1901,21 @@ function createConfigComponent(
               ? renderCombosLines(w)
               : mode === "combo-name"
                 ? renderComboNameLines(w)
-                : renderListLines(w);
+                : mode === "text-edit"
+                  ? renderTextLines(w)
+                  : renderListLines(w);
       cacheKey = key;
       cachedLines = lines;
       return lines;
     },
     handleInput: (data: string): void => {
       if (saving) return;
-      if (mode === "model") handleModelKey(data);
-      else if (mode === "effort") handleEffortKey(data);
-      else if (mode === "combos") handleCombosKey(data);
-      else if (mode === "combo-name") handleComboNameKey(data);
-      else handleListKey(data);
+    if (mode === "model") handleModelKey(data);
+    else if (mode === "effort") handleEffortKey(data);
+    else if (mode === "combos") handleCombosKey(data);
+    else if (mode === "combo-name") handleComboNameKey(data);
+    else if (mode === "text-edit") handleTextKey(data);
+    else handleListKey(data);
     },
     invalidate: (): void => {
       cacheKey = "";

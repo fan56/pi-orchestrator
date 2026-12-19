@@ -50,8 +50,23 @@ export const PLANNER_FILE_READ_TOOLS: ReadonlySet<string> = new Set([
   "ls",
 ]);
 
-/** The four tools registered by this extension itself (activation-only exposure). */
+/** The five tools registered by this extension itself (activation-only exposure). */
 export const ORCHESTRATOR_OWNED_TOOLS: ReadonlySet<string> = new Set([
+  "git_inspect",
+  "todo_write",
+  "ask_user_question",
+  "orchestrator_handoff",
+  "orchestrator_task_update",
+]);
+
+/**
+ * Owned tools the Planner may call. `orchestrator_task_update` is owned for
+ * registration/visibility bookkeeping but deliberately NOT Planner-allowed
+ * (design §4.4): it is the Executor's reporting tool, hidden from the
+ * Planner, and a stray Planner call is denied by the role gate instead of
+ * being silently admitted by the allowlist.
+ */
+const PLANNER_OWNED_TOOLS: ReadonlySet<string> = new Set([
   "git_inspect",
   "todo_write",
   "ask_user_question",
@@ -73,9 +88,53 @@ export const TOPIC_MEMORY_TOOLS: ReadonlySet<string> = new Set([
  */
 export const PLANNER_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   ...PLANNER_FILE_READ_TOOLS,
-  ...ORCHESTRATOR_OWNED_TOOLS,
+  ...PLANNER_OWNED_TOOLS,
   ...TOPIC_MEMORY_TOOLS,
 ]);
+
+// ---------------------------------------------------------------------------
+// Configurable extra tools (synced from dsh-orchestrator v1.7.0)
+// ---------------------------------------------------------------------------
+
+/**
+ * Valid extra tool name: alphanumeric start, `[A-Za-z0-9_.:/-]`, 1-128 chars
+ * (case-sensitive). Guards the config-driven `plannerExtraTools` leaf against
+ * empty, whitespace, quote/comma-injection and control-character names.
+ */
+export const PLANNER_EXTRA_TOOL_RE: RegExp = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/;
+
+/** Optional per-call context for `plannerDenialReason` (config-driven extras). */
+export interface PlannerToolContext {
+  readonly extraTools?: ReadonlySet<string>;
+}
+
+/** Trim, filter by valid name pattern (case-sensitive), and deduplicate in order. */
+export function normalizePlannerExtraTools(raw: readonly unknown[] | undefined): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!PLANNER_EXTRA_TOOL_RE.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Extra tool names that are neither on the built-in planner allowlist nor
+ * owned by this extension: a user-listed `orchestrator_task_update` (or any
+ * other owned name) must stay behind the role gate, not be admitted as an
+ * "extra" (design §4.4).
+ */
+export function effectivePlannerExtraTools(extra: readonly string[] | undefined): string[] {
+  if (extra === undefined || extra.length === 0) return [];
+  return normalizePlannerExtraTools(extra).filter(
+    (name) => !PLANNER_ALLOWED_TOOLS.has(name) && !ORCHESTRATOR_OWNED_TOOLS.has(name),
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Denial groups: short English reasons, grouped by *why* a name is forbidden.
@@ -187,7 +246,15 @@ function denialWhy(name: string): string {
  * already renders the same allowlist, so repeating every name on each denial
  * only spends tokens. `src/runtime/hooks.ts` checks for a non-null result.
  */
-export function plannerDenialReason(toolName: string, args: unknown): string | null {
+export function plannerDenialReason(toolName: string, args: unknown, context?: PlannerToolContext): string | null {
+  // Configured extras bypass the allowlist but never the per-call payload
+  // guards: a built-in name listed in `extraTools` is still checked below.
+  if (context?.extraTools?.has(toolName)) {
+    const detail = PAYLOAD_GUARDS.get(toolName)?.(args);
+    if (detail === undefined) return null;
+    return `The Planner role cannot call "${toolName}" that way: ${detail}. ` +
+      "Adjust the call, or hand the work to the Executor with orchestrator_handoff(plan).";
+  }
   if (!PLANNER_ALLOWED_TOOLS.has(toolName)) {
     return `The Planner role does not run the work: "${toolName}" ${denialWhy(toolName)}. ` +
       "Read with read / grep / find / ls or inspect the repository with git_inspect, " +
@@ -197,4 +264,17 @@ export function plannerDenialReason(toolName: string, args: unknown): string | n
   if (detail === undefined) return null;
   return `The Planner role cannot call "${toolName}" that way: ${detail}. ` +
     "Adjust the call, or hand the work to the Executor with orchestrator_handoff(plan).";
+}
+
+/**
+ * Why `toolName` is denied for the Executor role, or `null` when allowed. The
+ * Executor runs with the full toolset; the only denial is the user-facing
+ * question tool, which the Planner owns — the Executor never addresses the
+ * user directly. Pure like `plannerDenialReason` (the deny path runs twice
+ * per call). The message routes the Executor back to the Planner.
+ */
+export function executorDenialReason(toolName: string): string | null {
+  if (toolName !== "ask_user_question") return null;
+  return `"${toolName}" is planner-only: the Executor never addresses the user. ` +
+    "Stop with no tool call and report the missing information to the Planner.";
 }

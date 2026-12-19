@@ -7,10 +7,14 @@
  */
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { createOrchestratorExtension } from "../../index.ts";
+import { staticOrchestratorPrompt } from "../../src/core/prompts.ts";
+import { rolePromptOf, tailStateOf } from "./tail-state-helpers.ts";
 import type { OrchestratorConfigFile } from "../../src/core/types.ts";
 import { ENTRY_ROLE } from "../../src/core/types.ts";
 import {
@@ -61,15 +65,14 @@ function reasonOf(entry: MockSessionEntry | undefined): string | undefined {
   return (entry?.data as { reason?: string } | undefined)?.reason;
 }
 
-/** Observe the live role through the request projection (no direct runtime access). */
+/**
+ * Observe the live WP-13a tail `<orchestrator-state>` notice through the
+ * request projection (no direct runtime access). The system section itself is
+ * the byte-invariant static prompt; the role and every dynamic field ride the
+ * tail. `""` while inactive.
+ */
 async function rolePrompt(harness: MockPiHarness): Promise<string> {
-  const messages = await harness.emitContextWithSystem([
-    { role: "system", content: "base", sections: {}, timestamp: 0 },
-    { role: "user", content: "probe", timestamp: 1 },
-  ]);
-  const sections = (messages[0] as { sections?: Record<string, unknown> } | undefined)?.sections;
-  const value = sections?.orchestrator_role;
-  return typeof value === "string" ? value : "";
+  return await tailStateOf(harness);
 }
 
 // ---------------------------------------------------------------------------
@@ -82,7 +85,8 @@ test("print mode runs Planner -> Handoff -> Executor -> Review -> Done with only
     assert.equal(harness.getContext().hasUI, false);
     await harness.dispatchSessionStart();
     await activate(harness);
-    assert.match(await rolePrompt(harness), /## Your role: PLANNER/);
+    assert.match(await rolePrompt(harness), /<orchestrator-state role="planner"/);
+    assert.equal(await rolePromptOf(harness), staticOrchestratorPrompt(), "the system section is the static prompt");
 
     await harness.dispatchTurnStart();
     await harness.dispatchMessageEnd({
@@ -92,7 +96,7 @@ test("print mode runs Planner -> Handoff -> Executor -> Review -> Done with only
       timestamp: 10,
     });
     await handoff(harness);
-    assert.match(await rolePrompt(harness), /## Your role: EXECUTOR/);
+    assert.match(await rolePrompt(harness), /<orchestrator-state role="executor"/);
 
     await harness.dispatchTurnStart();
     await harness.dispatchMessageEnd({
@@ -109,7 +113,7 @@ test("print mode runs Planner -> Handoff -> Executor -> Review -> Done with only
 
     // `pendingBoundarySync` tail reconciliation happens on the next request.
     const reviewPrompt = await rolePrompt(harness);
-    assert.match(reviewPrompt, /## Your role: PLANNER/);
+    assert.match(reviewPrompt, /<orchestrator-state role="planner"/);
     assert.match(reviewPrompt, /Review round/);
 
     await harness.dispatchTurnStart();
@@ -145,7 +149,7 @@ test("discarded boundary drafts roll memory back to the real branch tail", async
     await harness.dispatchSessionStart();
     await activate(harness);
     await handoff(harness);
-    assert.match(await rolePrompt(harness), /## Your role: EXECUTOR/);
+    assert.match(await rolePrompt(harness), /<orchestrator-state role="executor"/);
 
     const result = await harness.dispatchAgentBeforeSettle(
       { outcome: "completed" },
@@ -157,7 +161,7 @@ test("discarded boundary drafts roll memory back to the real branch tail", async
 
     // Memory was staged to Planner/review; the next turn_start must refold.
     await harness.dispatchTurnStart();
-    assert.match(await rolePrompt(harness), /## Your role: EXECUTOR/);
+    assert.match(await rolePrompt(harness), /<orchestrator-state role="executor"/);
     assert.equal(reasonOf(roleEntries(harness).at(-1)), "handoff");
     assert.equal(harness.setActiveToolsCallCount, 0);
   } finally {
@@ -310,7 +314,10 @@ test("an exception from setModel still resets internalModelSwitch via try/finall
 // ---------------------------------------------------------------------------
 
 for (const reviewState of ["review", "progress", "tool-failures"] as const) {
-  test(`agent_settled(aborted) backfills a Completion Banner from ${reviewState}`, async () => {
+  // WP-14a: the Stop no longer backfills the banner at settle — it stages
+  // `pendingAbortResume`, and the banner lands when the user's next turn
+  // opens, BEFORE the `user` entry (behavior 1 + 2).
+  test(`agent_settled(aborted) defers the Completion Banner to the user's next turn from ${reviewState}`, async () => {
     const harness = setup();
     try {
       if (reviewState === "progress") patchConfig(harness, { executorStepCap: 5 });
@@ -346,14 +353,25 @@ for (const reviewState of ["review", "progress", "tool-failures"] as const) {
         assert.equal(reasonOf(boundary.entries[0]), "tool-failures");
       }
 
-      // The user presses Esc during the Planner review step.
+      // The user presses Esc during the Planner review step: no banner yet,
+      // the transition entry stays the last one on the branch.
       await harness.dispatchAgentSettled(true);
+      assert.equal(reasonOf(roleEntries(harness).at(-1)), reviewState);
+      assert.equal(
+        roleEntries(harness).filter((entry) => reasonOf(entry) === "done").length,
+        0,
+      );
 
-      const done = roleEntries(harness).at(-1);
-      assert.equal(reasonOf(done), "done", "an aborted review must still produce a banner entry");
+      // The user's next turn writes done(aborted) FIRST, then the user entry.
+      await harness.dispatchBeforeAgentStart("user", "how far did it get?");
+
+      const entries = roleEntries(harness);
+      const done = entries.at(-2);
+      assert.equal(reasonOf(done), "done", "an aborted review still produces a banner entry");
       assert.equal((done?.data as { aborted?: boolean })?.aborted, true);
       const summary = (done?.data as { summary?: string })?.summary ?? "";
       assert.match(summary, /Planner's final reply was interrupted during review/);
+      assert.equal(reasonOf(entries.at(-1)), "user");
       assert.equal(harness.setActiveToolsCallCount, 0);
     } finally {
       harness.dispose();
@@ -379,13 +397,13 @@ test("streaming steer keeps the Executor role; an idle user message goes through
       content: [{ type: "text", text: "change course mid-execution" }],
       timestamp: 5,
     });
-    assert.match(await rolePrompt(harness), /## Your role: EXECUTOR/);
+    assert.match(await rolePrompt(harness), /<orchestrator-state role="executor"/);
     assert.equal(roleEntries(harness).length, before, "steer must not write a role entry");
 
     await harness.dispatchBeforeAgentStart("user", "new task");
     assert.equal(reasonOf(roleEntries(harness).at(-1)), "user");
     assert.equal((roleEntries(harness).at(-1)?.data as { prev?: string })?.prev, "executor");
-    assert.match(await rolePrompt(harness), /## Interrupted work/);
+    assert.match(await rolePrompt(harness), /interrupted the Executor/);
     assert.equal(harness.setActiveToolsCallCount, 0);
   } finally {
     harness.dispose();
@@ -429,13 +447,13 @@ test("two factory instances never share state", async () => {
     await first.dispatchSessionStart();
     await second.dispatchSessionStart();
     await activate(first);
-    assert.match(await rolePrompt(first), /## Your role: PLANNER/);
+    assert.match(await rolePrompt(first), /<orchestrator-state role="planner"/);
     assert.equal(await rolePrompt(second), "");
 
     await activate(second);
     await handoff(second);
-    assert.match(await rolePrompt(first), /## Your role: PLANNER/, "first instance must be untouched");
-    assert.match(await rolePrompt(second), /## Your role: EXECUTOR/);
+    assert.match(await rolePrompt(first), /<orchestrator-state role="planner"/, "first instance must be untouched");
+    assert.match(await rolePrompt(second), /<orchestrator-state role="executor"/);
 
     assert.equal(first.setActiveToolsCallCount, 0);
     assert.equal(second.setActiveToolsCallCount, 0);
@@ -455,20 +473,85 @@ test("/tree switching and compaction rebuild the same deterministic state", asyn
     await handoff(harness);
     const handoffEntry = roleEntries(harness).at(-1);
     assert.ok(handoffEntry !== undefined);
-    assert.match(await rolePrompt(harness), /## Your role: EXECUTOR/);
+    assert.match(await rolePrompt(harness), /<orchestrator-state role="executor"/);
 
     await harness.dispatchSessionCompact();
-    assert.match(await rolePrompt(harness), /## Your role: EXECUTOR/, "compaction must not reset state");
+    assert.match(await rolePrompt(harness), /<orchestrator-state role="executor"/, "compaction must not reset state");
 
     harness.switchBranch(activateEntry.id);
     await harness.dispatchSessionTree(activateEntry.id, handoffEntry.id);
-    assert.match(await rolePrompt(harness), /## Your role: PLANNER/);
+    assert.match(await rolePrompt(harness), /<orchestrator-state role="planner"/);
 
     harness.switchBranch(handoffEntry.id);
     await harness.dispatchSessionTree(handoffEntry.id, activateEntry.id);
-    assert.match(await rolePrompt(harness), /## Your role: EXECUTOR/);
+    assert.match(await rolePrompt(harness), /<orchestrator-state role="executor"/);
     assert.equal(harness.setActiveToolsCallCount, 0);
   } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// N2(a): a re-presented prompt (de-dup hit) must still expire the previous
+// turn's decision hint slots
+// ---------------------------------------------------------------------------
+
+const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("a re-presented prompt (same message id) still expires the previous turn's classify hint", async () => {
+  const harness = setup({ cwd: "/repo" });
+  // Pin the decision telemetry home to a temp dir for this test only (the
+  // log resolves its home lazily, once per process).
+  const decisionHome = mkdtempSync(join(tmpdir(), "pi-orch-lifecycle-decision-"));
+  const previousDecisionHome = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = decisionHome;
+  try {
+    patchConfig(harness, {
+      decisionEnabled: true,
+      decisionClassify: true,
+      decisionTimeoutMs: 5000,
+    });
+    harness.injectClassifierForTest({
+      findOfType: () => ({ id: "jev-latest", provider: "typesafe" }) as never,
+      classify: async () => ({
+        api: "typesafe-system-one",
+        provider: "typesafe",
+        model: "jev-latest",
+        answers: { kind: { type: "choice", choice: "request", confidence: 0.9 } },
+        stopReason: "stop",
+        timestamp: 0,
+      }),
+    });
+
+    await harness.dispatchSessionStart();
+    await activate(harness);
+
+    // Turn 1 parks the classify notice in the slot.
+    await harness.dispatchBeforeAgentStart("user", "identical text");
+    await sleepMs(120);
+    const tail1 = await tailStateOf(harness);
+    assert.ok(
+      tail1.includes("Decision layer classified this message"),
+      "sanity: turn 1 parked the classify notice in the planning tail",
+    );
+
+    // Turn 2 re-presents the SAME text: the message id is a de-dup hit, but
+    // the new user turn must still expire the previous turn's hint before
+    // the early return skips re-classification.
+    await harness.dispatchBeforeAgentStart("user", "identical text");
+    const tail2 = await tailStateOf(harness);
+    assert.equal(
+      tail2.includes("Decision layer classified this message"),
+      false,
+      "a de-dup-skipped user turn must still clear the stale classify hint",
+    );
+  } finally {
+    process.env.PI_CODING_AGENT_DIR = previousDecisionHome;
+    try {
+      rmSync(decisionHome, { recursive: true, force: true });
+    } catch {
+      // Non-fatal.
+    }
     harness.dispose();
   }
 });

@@ -19,6 +19,7 @@ import type { QuotaWindow } from "./src/core/quota.ts";
 import { ENTRY_PHASE_SEAL, ENTRY_ROLE, MSG_NOTICE } from "./src/core/types.ts";
 import { ConfigStore } from "./src/infra/config-store.ts";
 import { registerOrchestratorCommands } from "./src/runtime/commands.ts";
+import { createBeforeFirstHandoff } from "./src/runtime/decision-style-ask.ts";
 import type { ActivationPreconditionResult } from "./src/runtime/hooks.ts";
 import { registerOrchestratorHooks } from "./src/runtime/hooks.ts";
 import { createSessionRuntime } from "./src/runtime/session-runtime.ts";
@@ -33,8 +34,9 @@ import {
 } from "./src/runtime/virtual-model.ts";
 import { createAskUserQuestionTool } from "./src/tools/ask-user-question.ts";
 import { createGitInspectTool } from "./src/tools/git-inspect.ts";
-import { createHandoffTool } from "./src/tools/handoff.ts";
+import { commitHandoff, createHandoffTool } from "./src/tools/handoff.ts";
 import { probeAndRegisterOptionalTools, registerLoadTimeTools } from "./src/tools/registry.ts";
+import { createTaskUpdateTool } from "./src/tools/task-update.ts";
 import { createTodoWriteTool } from "./src/tools/todo-write.ts";
 import {
   createNoticeMessageRenderer,
@@ -73,8 +75,20 @@ export function createOrchestratorExtension(
     // 2. Load-time synchronous registration (so /resume restores the model).
     registerInitialVirtualModel(pi, runtime);
 
-    // 3. Load-time tools (conflict-free handoff).
-    registerLoadTimeTools(pi, runtime, createHandoffTool(pi, runtime));
+    // 3. Load-time tools (conflict-free handoff + the task ledger updater).
+    //    WP-15: the one-time decision-style first ask rides the handoff tool's
+    //    `beforeFirstHandoff` hook (sync-v2 §4.8) — it fires only while
+    //    `state.plan === null`, so review send-backs never re-trigger it.
+    //    `orchestrator_task_update` registers here so executor turns can
+    //    update the task ledger.
+    registerLoadTimeTools(
+      pi,
+      runtime,
+      createHandoffTool(pi, runtime, {
+        beforeFirstHandoff: createBeforeFirstHandoff(pi, runtime),
+      }),
+      [createTaskUpdateTool(pi, runtime)],
+    );
 
     // 4. Renderers (entry / hidden notice / tool folding).
     pi.registerEntryRenderer(ENTRY_ROLE, createRoleEntryRenderer(runtime));
@@ -221,6 +235,9 @@ export function createOrchestratorExtension(
       isVirtualModel: (model) => isVirtualModel(model),
       decisionCaller: () => decisionCallerInstance,
       decisionLog: () => decisionLog,
+      // WP-14c (hooks D, sync-v2 §4.11): the slash-skill direct path commits
+      // through the same programmatic entry the handoff tool uses.
+      commitHandoff: (ctx, input, options) => commitHandoff(pi, runtime, ctx, input, options),
     });
 
     // 8. Spinner coupling. Start on `agent_start` (P1-10): a `_prepareRun()`

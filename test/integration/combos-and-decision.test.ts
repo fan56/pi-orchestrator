@@ -29,6 +29,9 @@ process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-orch-decision-i
 import { ENTRY_ROLE } from "../../src/core/types.ts";
 import type { OrchestratorConfigFile } from "../../src/core/types.ts";
 import { createOrchestratorExtension } from "../../index.ts";
+import { staticOrchestratorPrompt } from "../../src/core/prompts.ts";
+import { decisionStyleQuestion } from "../../src/core/decision-style.ts";
+import { rolePromptOf as staticSectionOf, tailStateOf } from "./tail-state-helpers.ts";
 import {
   createMockPiHarness,
   DEFAULT_EXECUTOR_MODEL,
@@ -58,15 +61,13 @@ after(() => {
   }
 });
 
-/** Observe the live role prompt exactly as a real request would receive it. */
+/**
+ * Observe the live WP-13a tail `<orchestrator-state>` notice exactly as a
+ * real request would receive it. The system section is the byte-invariant
+ * static prompt; decision-layer hints and the role ride the tail (§4.2).
+ */
 async function rolePromptOf(harness: MockPiHarness): Promise<string> {
-  const messages = await harness.emitContextWithSystem([
-    { role: "system", content: "base", sections: {}, timestamp: 0 },
-    { role: "user", content: "probe", timestamp: 1 },
-  ]);
-  const sections = (messages[0] as { sections?: Record<string, unknown> } | undefined)?.sections;
-  const value = sections?.orchestrator_role;
-  return typeof value === "string" ? value : "";
+  return await tailStateOf(harness);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -269,6 +270,7 @@ describe("decision layer on = hint delivery (B8)", () => {
     await harness.dispatchBeforeAgentStart("user", "fix the bug");
     await harness.dispatchAgentStart();
     await harness.dispatchTurnStart();
+    assert.equal(await staticSectionOf(harness), staticOrchestratorPrompt(), "the system section is the static prompt");
     const earlyPrompt = await rolePromptOf(harness);
     assert.equal(earlyPrompt.includes("Decision layer classified this message"), false,
       "the hint must not appear before the classify result arrives");
@@ -282,10 +284,11 @@ describe("decision layer on = hint delivery (B8)", () => {
       latePrompt.includes("Decision layer classified this message"),
       "a late classify hint must still be delivered to the planner (A2 fix)",
     );
-    // Consumed exactly once: a further planning request must not repeat it.
+    // Phase-persistent: a further planning request in the same phase (no new
+    // user turn) must still carry it, so the tail stays byte-stable.
     const againPrompt = await rolePromptOf(harness);
-    assert.equal(againPrompt.includes("Decision layer classified this message"), false,
-      "the hint is consumed once and must not repeat");
+    assert.ok(againPrompt.includes("Decision layer classified this message"),
+      "the hint persists across planning requests within the same phase");
 
     // Executor phase must never see the classify hint.
     const tool = harness.getRegisteredTool("orchestrator_handoff");
@@ -305,12 +308,12 @@ describe("decision layer on = hint delivery (B8)", () => {
       harness.getToolContext(),
     );
     const executorPrompt = await rolePromptOf(harness);
-    assert.match(executorPrompt, /## Your role: EXECUTOR/);
+    assert.match(executorPrompt, /<orchestrator-state role="executor"/);
     assert.equal(executorPrompt.includes("Decision layer classified this message"), false,
       "the classify hint must never leak into the executor phase");
   });
 
-  test("a review hint that lands after the review request starts is consumed in review and expires on the next user turn", async () => {
+  test("a review hint that lands after the review request starts persists across review requests and expires on the next user turn", async () => {
     const harness = harnessWithConfig({
       decisionEnabled: true,
       decisionReview: true,
@@ -363,22 +366,218 @@ describe("decision layer on = hint delivery (B8)", () => {
     // non-review reader) and be consumed on the next review request.
     await sleep(120);
     const reviewPrompt = await rolePromptOf(harness);
-    assert.match(reviewPrompt, /## Your role: PLANNER/);
+    assert.match(reviewPrompt, /<orchestrator-state role="planner"/);
     assert.ok(
       reviewPrompt.includes("Decision layer reviewed the executor's report"),
       "a late review hint must be consumed during the review phase (A2 fix)",
     );
     assert.equal(reviewPrompt.includes("Decision layer classified this message"), false);
 
-    // Consumed once; a third review request must not repeat it.
+    // Phase-persistent: a further review request in the same review phase
+    // must still carry it, so the tail stays byte-stable.
     const repeatPrompt = await rolePromptOf(harness);
-    assert.equal(repeatPrompt.includes("Decision layer reviewed the executor's report"), false,
-      "the review hint must not repeat after consumption");
+    assert.ok(repeatPrompt.includes("Decision layer reviewed the executor's report"),
+      "the review hint persists across review requests within the same phase");
 
     // A NEW user turn expires any unconsumed decision slots.
     await harness.dispatchBeforeAgentStart("user", "next request entirely unrelated");
     const newTurnPrompt = await rolePromptOf(harness);
     assert.equal(newTurnPrompt.includes("Decision layer reviewed the executor's report"), false,
       "an old review hint must never leak into a later user turn");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// WP-15: composition root wiring — the decision-style first ask rides
+// `orchestrator_handoff`'s `beforeFirstHandoff` hook, `orchestrator_task_update`
+// registers at load time, and `/orchestrator status` gains the
+// `Decision style:` / `Planner extra tools:` lines (sync-v2 §4.8 / WP-15).
+// ---------------------------------------------------------------------------
+
+/** Drive one planner first pass up to the point where a handoff may execute. */
+async function plannerFirstPass(harness: MockPiHarness): Promise<void> {
+  await harness.dispatchSessionStart();
+  await harness.runCommand("orchestrator", "on");
+  await harness.dispatchBeforeAgentStart("user", "fix the bug");
+  await harness.dispatchAgentStart();
+  await harness.dispatchTurnStart();
+}
+
+/** Execute `orchestrator_handoff` through the composition-root registration. */
+async function executeHandoff(
+  harness: MockPiHarness,
+): Promise<{ isError?: boolean; details?: { error?: string; reviewRound?: number } }> {
+  const tool = harness.getRegisteredTool("orchestrator_handoff");
+  assert.ok(tool, "the handoff tool must be registered");
+  const execute = tool.definition.execute as (
+    toolCallId: string,
+    params: unknown,
+    signal: unknown,
+    onUpdate: unknown,
+    ctx: unknown,
+  ) => Promise<{ isError?: boolean; details?: { error?: string; reviewRound?: number } }>;
+  return await execute(
+    "handoff-wp15",
+    { plan: "# Plan\n## Goal\nx\n## Steps\n1. do\n## Acceptance criteria\n- ok\n## Proof\nnone" },
+    undefined,
+    undefined,
+    harness.getToolContext(),
+  );
+}
+
+describe("composition root wiring (WP-15)", () => {
+  test("loading index.ts registers the handoff and task update tools without throwing", () => {
+    const harness = harnessWithConfig({});
+    assert.ok(
+      harness.getRegisteredTool("orchestrator_handoff"),
+      "orchestrator_handoff must be registered",
+    );
+    assert.ok(
+      harness.getRegisteredTool("orchestrator_task_update"),
+      "orchestrator_task_update must be registered by the composition root",
+    );
+  });
+
+  test("unconfigured askStyle: the first handoff asks once and the answer persists to the global config file", async () => {
+    const harness = harnessWithConfig({});
+    await plannerFirstPass(harness);
+
+    // The ask overlay resolves with the user's multi-select answer.
+    harness.uiCustomResultQueue.push({
+      cancelled: false,
+      answers: [
+        {
+          id: "1",
+          question: decisionStyleQuestion().question,
+          selected: ["Technical decisions"],
+          custom: "",
+        },
+      ],
+    });
+
+    const result = await executeHandoff(harness);
+    assert.notEqual(result.isError, true, "the handoff must proceed after the answer");
+
+    const file = JSON.parse(harness.readConfigForTest()) as { askStyle?: string };
+    assert.equal(file.askStyle, "Technical decisions", "the answer must land in the global config file");
+  });
+
+  test("configured askStyle: no first ask pops and the handoff proceeds", async () => {
+    const harness = harnessWithConfig({ askStyle: "none" });
+    await plannerFirstPass(harness);
+
+    // Direct "did the panel open" probe: ui.custom consumes from this queue.
+    // A sentinel left unconsumed after the handoff proves the panel never
+    // popped (under cancel = skip-and-continue, an aborted handoff can no
+    // longer serve as the not-asked signal).
+    const sentinel = { cancelled: false, answers: [] };
+    harness.uiCustomResultQueue.push(sentinel);
+
+    const result = await executeHandoff(harness);
+    assert.notEqual(result.isError, true, "a configured askStyle must skip the ask");
+    assert.equal(harness.uiCustomResultQueue.length, 1, "the panel must not open");
+    assert.equal(harness.uiCustomResultQueue[0], sentinel, "the sentinel must stay unconsumed");
+
+    const file = JSON.parse(harness.readConfigForTest()) as { askStyle?: string };
+    assert.equal(file.askStyle, "none", "the configured value must stay untouched");
+  });
+
+  test("a cancelled first ask skips the ask and the handoff continues with no config write", async () => {
+    const harness = harnessWithConfig({});
+    await plannerFirstPass(harness);
+
+    harness.uiCustomResultQueue.push({ cancelled: true, answers: [] });
+
+    const result = await executeHandoff(harness);
+    assert.notEqual(result.isError, true, "a cancelled ask must not abort the handoff (skip)");
+
+    const file = JSON.parse(harness.readConfigForTest()) as { askStyle?: string };
+    assert.equal(file.askStyle ?? "", "", "a cancelled ask must not persist askStyle");
+
+    // Same session: the second handoff attempt must not pop the panel again.
+    // A NEW user turn clears the plan (`applyUserTurnTransition`), so the next
+    // handoff is a REAL first handoff and the hook actually runs — the
+    // unanswered session style alone must keep the panel closed.
+    await harness.dispatchBeforeAgentStart("user", "next request in the same session");
+    const sentinel = { cancelled: false, answers: [] };
+    harness.uiCustomResultQueue.push(sentinel);
+    const second = await executeHandoff(harness);
+    assert.notEqual(second.isError, true, "the second first-handoff must proceed");
+    assert.equal(harness.uiCustomResultQueue.length, 1, "no second ask in this session");
+    assert.equal(harness.uiCustomResultQueue[0], sentinel, "the sentinel must stay unconsumed");
+  });
+
+  test("status: no configured style reads as not set (asks once), extras read as none", async () => {
+    const harness = harnessWithConfig({});
+    await harness.dispatchSessionStart();
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) => n.message.includes("Decision style: not set (asks once)")),
+      "an unconfigured style must read as `not set (asks once)`",
+    );
+    assert.ok(
+      harness.notifications.some((n) => n.message.includes("Planner extra tools: none")),
+      "empty planner extra tools must read as `none`",
+    );
+  });
+
+  test("status: configured categories and planner extra tools are shown", async () => {
+    const harness = harnessWithConfig({
+      askStyle: "Technical decisions、Scope changes",
+      plannerExtraTools: ["ctx7", "read"],
+    });
+    await harness.dispatchSessionStart();
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) =>
+        n.message.includes("Decision style: Technical decisions, Scope changes"),
+      ),
+      "a configured category list must render as its categories",
+    );
+    assert.ok(
+      harness.notifications.some((n) => /^Planner extra tools: ctx7$/m.test(n.message)),
+      "the effective planner extra tools must be listed as the full line (no `read`)",
+    );
+  });
+
+  test("status: a configured askStyle of 'none' reads as none", async () => {
+    const harness = harnessWithConfig({ askStyle: "none" });
+    await harness.dispatchSessionStart();
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) => n.message.includes("Decision style: none")),
+      "the configured `none` must pass through as-is",
+    );
+  });
+
+  test("status: an unanswered first ask is distinct from an explicit none", async () => {
+    const harness = harnessWithConfig({});
+    await plannerFirstPass(harness);
+
+    harness.uiCustomResultQueue.push({ cancelled: true, answers: [] });
+    await executeHandoff(harness);
+
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) =>
+        n.message.includes("Decision style: not answered (no more asks this session)"),
+      ),
+      "a cancelled ask must read as `not answered (no more asks this session)`",
+    );
+    assert.ok(
+      !harness.notifications.some((n) => /Decision style: none\b/m.test(n.message)),
+      "an unanswered ask must NOT render as a bare `none` (cancel writes no config)",
+    );
+  });
+
+  test("status runs without throwing in non-TUI (rpc) mode", async () => {
+    const harness = harnessWithConfig({});
+    await harness.dispatchSessionStart();
+    harness.setMode("rpc");
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) => n.message.includes("Decision style: not set (asks once)")),
+      "status must render the decision-style line without a TUI",
+    );
   });
 });

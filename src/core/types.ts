@@ -87,7 +87,12 @@ export const HISTORY_CAP = 20;
 export const CLOSED_CARD_REPLY_PREVIEW_MAX_CHARS = 400;
 export const CLOSED_CARD_REPLY_PREVIEW_CAP = 1;
 
-export const EXECUTOR_STEP_CAP = { min: 5, max: 500, default: 30 } as const;
+/**
+ * 0 = unlimited steps (aligned with dsh-orchestrator v1.1.0). Only enforced
+ * when the value is positive (`executorGuardrail`'s `cap > 0` guard), so the
+ * default never trips the progress guardrail.
+ */
+export const EXECUTOR_STEP_CAP = { min: 0, max: 500, default: 0 } as const;
 export const TOOL_FAIL_THRESHOLD = { min: 1, max: 20, default: 2 } as const;
 /**
  * Aligned with dsh-orchestrator 0.8.0: default 10 rounds, hard cap 20. A
@@ -334,6 +339,13 @@ export interface WorkspaceOverride {
   readonly executorStepCap?: number;
   readonly toolFailThreshold?: number;
   readonly maxReviewRounds?: number;
+  /** Decision-style leaf; a non-empty workspace value overrides the global one. */
+  readonly askStyle?: string;
+  /**
+   * Extra planner tools; key presence replaces the global list, so an explicit
+   * `[]` clears the inherited extras.
+   */
+  readonly plannerExtraTools?: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +399,18 @@ export interface OrchestratorConfigFile {
   readonly executorStepCap: number;
   readonly toolFailThreshold: number;
   readonly maxReviewRounds: number;
+  /**
+   * Decision style: `''` = unconfigured (asked once before the first handoff
+   * and written back to the global layer), `'none'` = the agent decides
+   * everything, any other value = a category the user must sign off on.
+   * Optional so a pre-WP-06 file still parses; `undefined` behaves as `''`.
+   */
+  readonly askStyle?: string;
+  /**
+   * Extra tool names appended to the planner's built-in list. Optional so a
+   * pre-WP-06 file still parses; `undefined` behaves as `[]`.
+   */
+  readonly plannerExtraTools?: readonly string[];
   readonly workspaces: Readonly<Record<string, WorkspaceOverride>>;
   /**
    * Named combinations exposed as `orchestrator-<name>` virtual models.

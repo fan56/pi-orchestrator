@@ -23,6 +23,7 @@ import { ENTRY_ROLE } from "../../src/core/types.ts";
 import type { OrchestratorRole, PhaseTodoItem, RoleReason } from "../../src/core/types.ts";
 import { createSessionRuntime } from "../../src/runtime/session-runtime.ts";
 import type { SessionRuntime } from "../../src/runtime/session-runtime.ts";
+import { createToolRendererResolver } from "../../src/tui/tool-folding.ts";
 import {
   INSPECTOR_EMPTY_STATE,
   INSPECTOR_TAB_TITLES,
@@ -584,5 +585,67 @@ describe("inspector.ts - mouse wheel and width safety", () => {
       assert.equal(visibleWidth(text), markerColumn + 1, `ragged line: ${text}`);
       assert.match(text[markerColumn] ?? "", /^[#|]$/, text);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C-11: host-dependent status lines (Tab 3)
+// ---------------------------------------------------------------------------
+
+describe("inspector.ts - host-dependent status lines (C-11)", () => {
+  /** Run `body` with PI_DURABLE_SESSION_ID set, restoring the env afterwards. */
+  function withDurableEnv<T>(body: () => T): T {
+    process.env.PI_DURABLE_SESSION_ID = "inspector-unit-test";
+    try {
+      return body();
+    } finally {
+      delete process.env.PI_DURABLE_SESSION_ID;
+    }
+  }
+
+  function tab3Text(runtime: SessionRuntime): string {
+    return plain(buildInspectorTabs(runtime)[2]!.lines);
+  }
+
+  test("non-durable shows only the Tool folding line, from the observed value", () => {
+    assert.equal(process.env.PI_DURABLE_SESSION_ID, undefined);
+    const text = tab3Text(activeRuntime());
+    assert.match(text, /Tool folding: not engaged \(host renders tool rows\)/);
+    assert.doesNotMatch(text, /Host: pi-durable-tui/);
+    assert.doesNotMatch(text, /Continuations:/);
+  });
+
+  test("durable host shows Host, Tool folding and Continuations lines", () => {
+    withDurableEnv(() => {
+      const text = tab3Text(activeRuntime());
+      assert.match(text, /Host: pi-durable-tui/);
+      assert.match(text, /Tool folding: not engaged \(host renders tool rows\)/);
+      assert.match(text, /Continuations: 0\/5/);
+    });
+  });
+
+  test("Continuations budget counts chainContinues and reserves queuedInputsInChain", () => {
+    withDurableEnv(() => {
+      const runtime = activeRuntime();
+      runtime.chainContinues = 2;
+      runtime.queuedInputsInChain = 1;
+      assert.match(tab3Text(runtime), /Continuations: 2\/4/);
+
+      const floored = activeRuntime();
+      floored.chainContinues = 2;
+      floored.queuedInputsInChain = 7;
+      assert.match(tab3Text(floored), /Continuations: 2\/1/);
+    });
+  });
+
+  test("a host-called folding resolver flips Tool folding to engaged", () => {
+    const runtime = activeRuntime();
+    assert.doesNotMatch(tab3Text(runtime), /Tool folding: engaged/);
+    assert.match(tab3Text(runtime), /Tool folding: not engaged \(host renders tool rows\)/);
+
+    runtime.registerMutedToolCall("ignored-id", "read");
+    const renderers = createToolRendererResolver(runtime)("read", () => undefined);
+    assert.ok(renderers, "the resolver must take over the muted tool");
+    assert.match(tab3Text(runtime), /Tool folding: engaged/);
   });
 });

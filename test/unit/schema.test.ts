@@ -139,7 +139,7 @@ test("constants match the architecture contract", () => {
   assert.equal(PHASE_REPLIES_CAP, 12);
   assert.equal(CLOSED_CARD_REPLY_PREVIEW_MAX_CHARS, 400);
   assert.equal(CLOSED_CARD_REPLY_PREVIEW_CAP, 1);
-  assert.deepEqual(EXECUTOR_STEP_CAP, { min: 5, max: 500, default: 30 });
+  assert.deepEqual(EXECUTOR_STEP_CAP, { min: 0, max: 500, default: 0 });
   assert.deepEqual(TOOL_FAIL_THRESHOLD, { min: 1, max: 20, default: 2 });
   assert.deepEqual(MAX_REVIEW_ROUNDS, { min: 1, max: 20, default: 10 });
 });
@@ -514,7 +514,7 @@ test("parseOrchestratorConfigFile enforces structure and numeric ranges", () => 
     withFields(validConfig(), { workspaceScoped: 1 }),
     withFields(validConfig(), { planner: { provider: "p", model: "m" } }),
     withFields(validConfig(), { executor: { provider: "p", model: "m", effort: "bogus" } }),
-    withFields(validConfig(), { executorStepCap: 4 }),
+    withFields(validConfig(), { executorStepCap: -1 }),
     withFields(validConfig(), { executorStepCap: 501 }),
     withFields(validConfig(), { toolFailThreshold: 0 }),
     withFields(validConfig(), { toolFailThreshold: 21 }),
@@ -559,6 +559,24 @@ test("normalizeOrchestratorConfigFile falls back field by field", () => {
   assert.equal(normalized.workspaces["/good"]?.executorStepCap, 40);
 });
 
+test("executorStepCap 0 is legal (unlimited) and 0 is the default", () => {
+  assert.equal(DEFAULT_ORCHESTRATOR_CONFIG.executorStepCap, 0);
+  const zero = parseOrchestratorConfigFile(withFields(validConfig(), { executorStepCap: 0 }));
+  assert.ok(zero);
+  assert.equal(zero.executorStepCap, 0);
+  // The lower bound is 0, so the pure range check accepts 1-4 as well.
+  assert.ok(parseOrchestratorConfigFile(withFields(validConfig(), { executorStepCap: 4 })));
+});
+
+test("executorStepCap falls back to 0 when absent and keeps an explicit 30", () => {
+  const absent = validConfig();
+  delete absent.executorStepCap;
+  assert.equal(normalizeOrchestratorConfigFile(absent).executorStepCap, 0);
+  const explicit = parseOrchestratorConfigFile(withFields(validConfig(), { executorStepCap: 30 }));
+  assert.ok(explicit);
+  assert.equal(explicit.executorStepCap, 30);
+});
+
 test("isConfigRoutingValid enforces the planner/executor separation rules", () => {
   const check = (overrides: Record<string, unknown>): boolean =>
     isConfigRoutingValid(
@@ -576,4 +594,51 @@ test("isConfigRoutingValid enforces the planner/executor separation rules", () =
     true,
   );
   assert.equal(isConfigRoutingValid(DEFAULT_ORCHESTRATOR_CONFIG), false);
+});
+
+// ---------------------------------------------------------------------------
+// 8. WP-06 extra config leaves (askStyle / plannerExtraTools)
+// ---------------------------------------------------------------------------
+
+test("WP-06 leaves parse on overrides and reject illegal values strictly", () => {
+  // asWorkspaceOverride accepts the two new leaves, including '' and [].
+  assert.deepEqual(asWorkspaceOverride({ askStyle: "none", plannerExtraTools: ["ctx7"] }), {
+    askStyle: "none",
+    plannerExtraTools: ["ctx7"],
+  });
+  assert.deepEqual(asWorkspaceOverride({ askStyle: "", plannerExtraTools: [] }), {
+    askStyle: "",
+    plannerExtraTools: [],
+  });
+  assert.equal(asWorkspaceOverride({ askStyle: 1 }), null);
+  assert.equal(asWorkspaceOverride({ plannerExtraTools: ["ok", 3] }), null);
+  assert.equal(asWorkspaceOverride({ plannerExtraTools: "read" }), null);
+
+  // Strict whole-file guard: legal values pass, present-but-illegal rejects.
+  const legal = parseOrchestratorConfigFile(
+    withFields(validConfig(), { askStyle: "none", plannerExtraTools: ["ctx7"] }),
+  );
+  assert.ok(legal);
+  assert.equal(legal.askStyle, "none");
+  assert.deepEqual(legal.plannerExtraTools, ["ctx7"]);
+  assert.equal(parseOrchestratorConfigFile(withFields(validConfig(), { askStyle: 42 })), null);
+  assert.equal(
+    parseOrchestratorConfigFile(withFields(validConfig(), { plannerExtraTools: [7] })),
+    null,
+  );
+
+  // Absent keys behave as the defaults on a pre-WP-06 file (strict + normalize).
+  const absent = parseOrchestratorConfigFile(validConfig());
+  assert.ok(absent);
+  assert.equal(absent.askStyle, "");
+  assert.deepEqual(absent.plannerExtraTools, []);
+  const normalized = normalizeOrchestratorConfigFile(validConfig());
+  assert.equal(normalized.askStyle, "");
+  assert.deepEqual(normalized.plannerExtraTools, []);
+  assert.equal(normalizeOrchestratorConfigFile(withFields(validConfig(), { askStyle: 42 })).askStyle, "");
+  assert.deepEqual(
+    normalizeOrchestratorConfigFile(withFields(validConfig(), { plannerExtraTools: [7] }))
+      .plannerExtraTools,
+    [],
+  );
 });

@@ -11,6 +11,9 @@
  * `runtime.recordAskBatch()`. Cancellation carries `details.cancelled === true`
  * so P1-3 `isExecutorFailure` exempts it from the failure counter.
  *
+ * WP-11 additionally exports `askUserQuestions()`, a reusable helper that lets
+ * extension code (not the model) ask the user through the same UI paths.
+ *
  * All copy is English (Batch 1 rule).
  */
 
@@ -40,6 +43,9 @@ interface NormalizedQuestion extends AskQuestionInput {
 
 const OTHER_LABEL = "Other...";
 const MAX_QUESTIONS = 8;
+
+/** Never-throw degradation (R-2): a rejecting UI stack reads as "cancelled". */
+const CANCELLED_OVERLAY: AskOverlayResult = { cancelled: true, answers: [] };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -233,13 +239,13 @@ export function createAskUserQuestionTool(runtime: AskUserQuestionRuntime) {
       let reason: AskUserQuestionDetails["reason"] = "answered";
 
       if (ctx.mode === "rpc") {
-        result = await collectViaSelect(ctx.ui, questions, signal);
+        result = await collectViaSelect(ctx.ui, questions, signal).catch(() => CANCELLED_OVERLAY);
       } else {
         const overlay: AskOverlayResult | undefined = await runAskOverlay(ctx.ui, questions, signal)
           .catch(() => undefined);
         result =
           overlay === undefined || overlay === null || typeof overlay.cancelled !== "boolean"
-            ? await collectViaSelect(ctx.ui, questions, signal)
+            ? await collectViaSelect(ctx.ui, questions, signal).catch(() => CANCELLED_OVERLAY)
             : overlay;
       }
       result = rekeyAnswers(questions, result);
@@ -252,4 +258,109 @@ export function createAskUserQuestionTool(runtime: AskUserQuestionRuntime) {
       };
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// WP-11 helper: ask the user from extension code, outside the tool surface.
+// ---------------------------------------------------------------------------
+
+/** One folded answer: the chosen option labels plus the `Other...` free text. */
+export interface AskHelperAnswer {
+  readonly selected: readonly string[];
+  readonly custom: string;
+}
+
+export interface AskHelperResult {
+  readonly status: "answered" | "cancelled" | "unavailable" | "timeout";
+  /** Answers keyed by the model-supplied question id. */
+  readonly answers: Readonly<Record<string, AskHelperAnswer>>;
+}
+
+export interface AskHelperOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+/** Fold an overlay result onto the helper's id-keyed answer map. */
+function foldHelperAnswers(
+  questions: readonly NormalizedQuestion[],
+  result: AskOverlayResult,
+): AskHelperResult {
+  if (result.cancelled) return { status: "cancelled", answers: {} };
+  const answers: Record<string, AskHelperAnswer> = {};
+  for (const answer of rekeyAnswers(questions, result).answers) {
+    answers[answer.id] = { selected: answer.selected, custom: answer.custom };
+  }
+  return { status: "answered", answers };
+}
+
+/**
+ * Ask the user `questions` from extension code (WP-11) through the same
+ * overlay / select degradation paths as the `ask_user_question` tool.
+ *
+ * Multi-select answers fold into `{ selected, custom }`; an already-aborted
+ * `signal` yields `"cancelled"`; `!ctx.hasUI` yields `"unavailable"` without
+ * blocking; a `timeoutMs` deadline that elapses first closes the still-visible
+ * panel and yields `"timeout"`.
+ * `createAskUserQuestionTool` keeps its signature and behavior unchanged.
+ */
+export async function askUserQuestions(
+  ctx: ExtensionToolContext,
+  questions: readonly unknown[],
+  options: AskHelperOptions = {},
+): Promise<AskHelperResult> {
+  // Tier 1: no dialog-capable UI (print / json) -- never block the caller.
+  if (!ctx.hasUI) return { status: "unavailable", answers: {} };
+  const signal = options.signal;
+  if (signal?.aborted) return { status: "cancelled", answers: {} };
+
+  const normalized = normalizeQuestions(questions);
+  // WP-11b: helper-owned close signal. Both host versions (1.8 / 1.10) expose
+  // programmatic panel close only through the abort listener `runAskOverlay`
+  // registers with `ui.custom`'s `onHandle`, so a timeout closes the panel by
+  // aborting this controller on the merged signal.
+  const closePanel = new AbortController();
+  const panelSignal = signal === undefined
+    ? closePanel.signal
+    : AbortSignal.any([signal, closePanel.signal]);
+
+  let pending: Promise<AskOverlayResult>;
+  if (ctx.mode === "rpc") {
+    pending = collectViaSelect(ctx.ui, normalized, panelSignal);
+  } else {
+    pending = runAskOverlay(ctx.ui, normalized, panelSignal)
+      .catch(() => undefined)
+      .then((overlay) =>
+        overlay === undefined || overlay === null || typeof overlay.cancelled !== "boolean"
+          ? collectViaSelect(ctx.ui, normalized, panelSignal)
+          : overlay,
+      );
+  }
+  // R-2: the helper's contract is to never end by throwing. A UI stack that
+  // rejects (broken RPC pipe, hostile stub) degrades to "cancelled".
+  pending = pending.catch(() => CANCELLED_OVERLAY);
+  // Swallow a late rejection when the timeout already won the race below.
+  pending.catch(() => {});
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline: Promise<"timeout"> | undefined = options.timeoutMs === undefined
+    ? undefined
+    : new Promise((resolve) => {
+        timer = setTimeout(() => {
+          // Shut the still-visible panel down first, then report the timeout.
+          closePanel.abort();
+          resolve("timeout");
+        }, options.timeoutMs);
+      });
+
+  try {
+    const outcome = deadline === undefined ? await pending : await Promise.race([pending, deadline]);
+    return outcome === "timeout"
+      ? { status: "timeout", answers: {} }
+      : foldHelperAnswers(normalized, outcome);
+  } finally {
+    // Belt and braces: never leave the panel open once the helper settles.
+    closePanel.abort();
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

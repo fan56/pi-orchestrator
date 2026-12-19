@@ -24,6 +24,7 @@ import {
 import {
   DEFAULT_ORCHESTRATOR_CONFIG,
   DEFAULT_ROUTE_CONFIG,
+  normalizeOrchestratorConfigFile,
 } from "../../src/core/schema.ts";
 import type { RouteConfig, WorkspaceOverride } from "../../src/core/types.ts";
 import { ConfigStore } from "../../src/infra/config-store.ts";
@@ -42,6 +43,8 @@ interface MutableConfig {
   executorStepCap: number;
   toolFailThreshold: number;
   maxReviewRounds: number;
+  askStyle?: string;
+  plannerExtraTools?: readonly string[];
   workspaces: Record<string, WorkspaceOverride>;
 }
 
@@ -196,7 +199,7 @@ test("validateEffectiveConfig requires both routes and rejects virtual self-recu
 
 test("validateEffectiveConfig checks all three numeric boundaries", () => {
   const file = baseConfig();
-  file.executorStepCap = 4;
+  file.executorStepCap = -1;
   file.toolFailThreshold = 21;
   file.maxReviewRounds = 0;
   const result = validateEffectiveConfig(resolveEffectiveConfig(file, ""));
@@ -206,6 +209,15 @@ test("validateEffectiveConfig checks all three numeric boundaries", () => {
     "toolFailThreshold",
     "maxReviewRounds",
   ]);
+});
+
+test("executorStepCap defaults to 0 (unlimited) when absent", () => {
+  const file = baseConfig();
+  delete (file as Partial<MutableConfig>).executorStepCap;
+  const effective = resolveEffectiveConfig(normalizeOrchestratorConfigFile(file), "");
+  assert.equal(effective.executorStepCap, DEFAULT_ORCHESTRATOR_CONFIG.executorStepCap);
+  assert.equal(effective.executorStepCap, 0);
+  assert.equal(validateEffectiveConfig(effective).valid, true);
 });
 
 test("validateEffectiveConfig allows a disabled, fully unconfigured config", () => {
@@ -442,4 +454,80 @@ test("ConfigStore.save detects an external revision change and does not overwrit
   const forced = store.save(baseConfig(), refreshed.revision);
   assert.equal(forced.ok, true);
   assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), baseConfig());
+});
+
+// ---------------------------------------------------------------------------
+// 7. WP-06 extra leaves: workspace fold + scope patches
+// ---------------------------------------------------------------------------
+
+test("resolveEffectiveConfig folds askStyle non-empty-only and plannerExtraTools by key presence", () => {
+  const file = baseConfig();
+  file.askStyle = "none";
+  file.plannerExtraTools = ["ctx7", "grep"];
+  file.workspaces["/repo/proj"] = {
+    askStyle: "review-first",
+    plannerExtraTools: ["serena"],
+  };
+
+  const overridden = resolveEffectiveConfig(file, "/repo/proj");
+  assert.equal(overridden.askStyle, "review-first");
+  assert.deepEqual(overridden.plannerExtraTools, ["serena"]);
+  assert.equal(overridden.sources.askStyle, "workspace");
+  assert.equal(overridden.sources.plannerExtraTools, "workspace");
+
+  // An empty workspace askStyle counts as unconfigured; an explicit [] clears.
+  file.workspaces["/repo/proj"] = { askStyle: "", plannerExtraTools: [] };
+  const cleared = resolveEffectiveConfig(file, "/repo/proj");
+  assert.equal(cleared.askStyle, "none");
+  assert.equal(cleared.sources.askStyle, "global");
+  assert.deepEqual(cleared.plannerExtraTools, []);
+  assert.equal(cleared.sources.plannerExtraTools, "workspace");
+
+  // Absent on both layers behaves as the defaults.
+  const bare = resolveEffectiveConfig(baseConfig(), "/repo/proj");
+  assert.equal(bare.askStyle, "");
+  assert.deepEqual(bare.plannerExtraTools, []);
+});
+
+test("resolveEffectiveConfig treats a whitespace-only workspace askStyle as unconfigured (R-5)", () => {
+  const file = baseConfig();
+  file.askStyle = "review-first";
+  file.workspaces["/repo/proj"] = { askStyle: "   " };
+
+  const resolved = resolveEffectiveConfig(file, "/repo/proj");
+  // The whitespace-only workspace key must not shadow the global leaf.
+  assert.equal(resolved.askStyle, "review-first");
+  assert.equal(resolved.sources.askStyle, "global");
+});
+
+test("applyScopePatch patches the WP-06 leaves on both scopes", () => {
+  const file = baseConfig();
+  // Global: value wins, null reverts to the built-in defaults.
+  const set = applyScopePatch(file, "global", "", {
+    askStyle: "none",
+    plannerExtraTools: ["ctx7"],
+  });
+  assert.equal(set.askStyle, "none");
+  assert.deepEqual(set.plannerExtraTools, ["ctx7"]);
+  const reverted = applyScopePatch(set, "global", "", {
+    askStyle: null,
+    plannerExtraTools: null,
+  });
+  assert.equal(reverted.askStyle, "");
+  assert.deepEqual(reverted.plannerExtraTools, []);
+
+  // Workspace: writes under the normalized key; an explicit [] is kept when it
+  // differs from the global list; null deletes the leaf (revert to global).
+  const withGlobalTools = applyScopePatch(file, "global", "", { plannerExtraTools: ["ctx7"] });
+  const ws = applyScopePatch(withGlobalTools, "workspace", "/repo/proj/", {
+    askStyle: "review-first",
+    plannerExtraTools: [],
+  });
+  assert.equal(ws.workspaces["/repo/proj"]?.askStyle, "review-first");
+  assert.deepEqual(ws.workspaces["/repo/proj"]?.plannerExtraTools, []);
+  const wsReverted = applyScopePatch(ws, "workspace", "/repo/proj/", {
+    plannerExtraTools: null,
+  });
+  assert.equal(wsReverted.workspaces["/repo/proj"]?.plannerExtraTools, undefined);
+  assert.equal(wsReverted.workspaces["/repo/proj"]?.askStyle, "review-first");
 });
