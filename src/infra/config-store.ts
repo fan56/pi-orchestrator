@@ -33,6 +33,7 @@ import {
   normalizeOrchestratorConfigFile,
   parseOrchestratorConfigFile,
 } from "../core/schema.ts";
+import { normalizePlannerExtraTools } from "../core/policy.ts";
 import type { OrchestratorConfigFile } from "../core/types.ts";
 
 // ---------------------------------------------------------------------------
@@ -89,6 +90,7 @@ const FLAG_FIELDS = [
   "decisionBackend",
   "decisionModel",
   "decisionReviewMode",
+  "askStyle",
 ] as const;
 
 // ---------------------------------------------------------------------------
@@ -114,6 +116,16 @@ function degradationWarning(parsed: Record<string, unknown>, config: Orchestrato
     // Absent on a 0.1.x file is legal (defaults apply), so only a present
     // field whose value was replaced is reported.
     if (raw !== undefined && !Object.is(raw, effective)) degraded.push(field);
+  }
+  // `plannerExtraTools` is an array, so `Object.is` cannot compare it; compare
+  // content instead. A present-but-illegal value (non-array or non-string
+  // element) normalizes to `[]` and is reported.
+  const rawPlannerExtraTools = parsed.plannerExtraTools;
+  if (
+    rawPlannerExtraTools !== undefined &&
+    JSON.stringify(rawPlannerExtraTools) !== JSON.stringify(config.plannerExtraTools)
+  ) {
+    degraded.push("plannerExtraTools");
   }
   const rawCombos = parsed.combos;
   if (rawCombos !== undefined) {
@@ -240,7 +252,19 @@ export class ConfigStore {
     if (!isRecord(parsed) || parsed.version !== 1) return this.degrade(revision);
     const strict = parseOrchestratorConfigFile(parsed);
     const config = strict ?? normalizeOrchestratorConfigFile(parsed);
-    const warning = strict !== null ? undefined : degradationWarning(parsed, config);
+    let warning = strict !== null ? undefined : degradationWarning(parsed, config);
+    // WP-06b: a strict-valid file may still carry names the planner guardrail
+    // (`normalizePlannerExtraTools`) drops at use time. Name the count once
+    // per revision instead of dropping them silently.
+    if (strict !== null && Array.isArray(parsed.plannerExtraTools)) {
+      const kept = normalizePlannerExtraTools(parsed.plannerExtraTools);
+      const dropped = parsed.plannerExtraTools.length - kept.length;
+      if (dropped > 0) {
+        warning = `Dropped ${dropped} invalid plannerExtraTools ${
+          dropped === 1 ? "entry" : "entries"
+        }; see /orchestrator status.`;
+      }
+    }
 
     const result: ConfigLoadResult = { config, revision, ...(warning === undefined ? {} : { warning }) };
     this.cached = { stat: revision, result };
