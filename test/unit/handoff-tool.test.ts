@@ -79,6 +79,11 @@ interface Harness {
   readonly branch: Record<string, unknown>[];
   readonly notices: Notice[];
   readonly hookCalls: { readonly signal: AbortSignal | undefined }[];
+  /**
+   * Mutable registry stub: tests flip these mid-hook to simulate the model
+   * catalog / credentials (`/logout`) moving while the first ask waits.
+   */
+  readonly registry: { findMiss: boolean; authOk: boolean };
   execute(params: Record<string, unknown>, signal?: AbortSignal): Promise<AgentToolResult<HandoffResultDetails>>;
 }
 
@@ -137,11 +142,15 @@ function makeHarness(
     },
   } as unknown as ExtensionAPI;
 
+  const registry = { findMiss: false, authOk: true };
   const ctx = {
     cwd: AGENT_DIR,
     modelRegistry: {
-      find: () => ({ provider: "executor-prov", id: "executor-model-1", hasAuth: true }),
-      hasConfiguredAuth: () => true,
+      find: () =>
+        registry.findMiss
+          ? undefined
+          : { provider: "executor-prov", id: "executor-model-1", hasAuth: true },
+      hasConfiguredAuth: () => registry.authOk,
     },
     sessionManager: {
       getBranch: () => branch,
@@ -167,6 +176,7 @@ function makeHarness(
     branch,
     notices,
     hookCalls,
+    registry,
     execute: (params, signal) => execute("handoff-1", params, signal, undefined, ctx),
   };
 }
@@ -557,6 +567,151 @@ describe("orchestrator_handoff plain path and gates", () => {
     assert.equal(h.notices.length, 0, "no executor anchor notice after the wait");
     assert.equal(h.runtime.taskRun, null, "no ledger after the wait");
     assert.equal(h.runtime.getState().role, "planner", "the runtime stays the Planner");
+  });
+
+  test("a config file made invalid while the first-ask hook is pending still refuses after it resolves to continue", async () => {
+    const originalConfig = readFileSync(CONFIG_PATH, "utf8");
+    let openAsk: (() => void) | undefined;
+    const askOpened = new Promise<void>((resolve) => {
+      openAsk = resolve;
+    });
+    let answerAsk: (() => void) | undefined;
+    const answer = new Promise<boolean>((resolve) => {
+      answerAsk = () => resolve(false);
+    });
+    const h = makeHarness(async () => {
+      openAsk!();
+      return answer;
+    });
+
+    try {
+      const pending = h.execute({ plan: PLAN });
+      await askOpened;
+
+      // `/orchestrator config` writes a colliding route pair (Planner and
+      // Executor on the same provider/model/effort) while the panel is open,
+      // THEN the user answers the ask with "continue". Each field is
+      // individually legal (so ConfigStore normalizes without clamping), but
+      // the effective snapshot fails validateEffectiveConfig — the pre-ask
+      // snapshot was valid, so only a post-wait re-check can refuse.
+      writeFileSync(
+        CONFIG_PATH,
+        `${JSON.stringify(
+          {
+            version: 1,
+            enabled: true,
+            workspaceScoped: true,
+            planner: { provider: "executor-prov", model: "executor-model-1", effort: "low" },
+            executor: { provider: "executor-prov", model: "executor-model-1", effort: "low" },
+            executorStepCap: 30,
+            toolFailThreshold: 2,
+            maxReviewRounds: 2,
+            workspaces: {},
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      );
+      answerAsk!();
+
+      const result = await pending;
+      assert.equal(result.isError, true, "the handoff must be refused after the wait");
+      assert.ok(
+        textOf(result).includes("configuration is invalid"),
+        "same refusal text as the pre-ask config gate",
+      );
+      assert.equal(roleEntryCount(h.branch), 1, "no role entry is written after the wait");
+      assert.equal(h.notices.length, 0, "no executor anchor notice after the wait");
+      assert.equal(h.runtime.taskRun, null, "no ledger after the wait");
+    } finally {
+      writeFileSync(CONFIG_PATH, originalConfig, "utf8");
+    }
+  });
+
+  test("executor credentials revoked while the first-ask hook is pending still refuse after it resolves to continue", async () => {
+    let openAsk: (() => void) | undefined;
+    const askOpened = new Promise<void>((resolve) => {
+      openAsk = resolve;
+    });
+    let answerAsk: (() => void) | undefined;
+    const answer = new Promise<boolean>((resolve) => {
+      answerAsk = () => resolve(false);
+    });
+    const h = makeHarness(async () => {
+      openAsk!();
+      return answer;
+    });
+
+    const pending = h.execute({ plan: PLAN });
+    await askOpened;
+
+    // `/logout executor-prov` drops the credentials while the panel is open,
+    // THEN the user answers the ask with "continue". The registry stub flips
+    // so only a post-wait re-check can see the revocation.
+    h.registry.authOk = false;
+    answerAsk!();
+
+    const result = await pending;
+    assert.equal(result.isError, true, "the handoff must be refused after the wait");
+    assert.ok(
+      textOf(result).includes("No credentials configured"),
+      "same refusal text as the pre-ask auth gate",
+    );
+    assert.equal(roleEntryCount(h.branch), 1, "no role entry is written after the wait");
+    assert.equal(h.notices.length, 0, "no executor anchor notice after the wait");
+    assert.equal(h.runtime.taskRun, null, "no ledger after the wait");
+  });
+
+  test("a review round consumed while the first-ask hook is pending commits from the re-read round, not the pre-ask snapshot", async () => {
+    let openAsk: (() => void) | undefined;
+    const askOpened = new Promise<void>((resolve) => {
+      openAsk = resolve;
+    });
+    let answerAsk: (() => void) | undefined;
+    const answer = new Promise<boolean>((resolve) => {
+      answerAsk = () => resolve(false);
+    });
+    const h = makeHarness(async () => {
+      openAsk!();
+      return answer;
+    });
+
+    const pending = h.execute({
+      plan: PLAN,
+      tasks: DIAMOND,
+      dependencyAnalysis: DIAMOND_ANALYSIS,
+    });
+    await askOpened;
+
+    // A review send-back commits elsewhere while the panel is open (round 0
+    // -> 1, plan no longer null), THEN the user answers with "continue". The
+    // committed entry and the task ledger must both derive from the re-read
+    // state, not from the pre-ask snapshot (which still said round 0).
+    h.runtime.applyCommittedEntry(
+      roleEntry("review", "planner", {
+        plan: "# Plan\n## Goal\nR.\n## Steps\n1. Fix.\n## Verification\n- Fixed.",
+        notes: "fix and resend",
+        reviewRound: 1,
+        prev: "executor",
+      }),
+    );
+    assert.equal(h.runtime.getState().reviewRound, 1, "the drift took hold before the answer");
+    answerAsk!();
+
+    const result = await pending;
+    assert.equal(result.isError, undefined, "the handoff commits after the wait");
+    const reviewRound = result.details.reviewRound;
+    assert.equal(reviewRound, 2, "the round continues from the re-read state (1 + 1)");
+    const committed = h.branch
+      .filter((entry) => entry.customType === ENTRY_ROLE)
+      .at(-1)?.data as Record<string, unknown>;
+    assert.equal(committed.reviewRound, reviewRound, "the entry carries the re-read round");
+    assert.equal(h.runtime.taskRun?.round, reviewRound, "the ledger opens on the same round");
+    assert.ok(
+      existsSync(artifactPath(h.sessionId, reviewRound)),
+      "the artifact lands on the re-read round",
+    );
   });
 });
 

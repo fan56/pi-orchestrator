@@ -212,7 +212,9 @@ export async function commitHandoff(
   },
   options?: CommitHandoffOptions,
 ): Promise<AgentToolResult<HandoffResultDetails>> {
-  const state = runtime.getState();
+  // `let`: after the first-ask wait below the snapshot is re-read wholesale,
+  // so the deny helper and the commit segment derive from the fresh state.
+  let state = runtime.getState();
   const deny = (reason: string): AgentToolResult<HandoffResultDetails> =>
     result(
       `orchestrator_handoff: ${reason}`,
@@ -233,7 +235,7 @@ export async function commitHandoff(
     return deny("Only the Planner can hand off; finish without tool calls to return control.");
   }
 
-  const effective = runtime.getEffectiveConfig(ctx.cwd);
+  let effective = runtime.getEffectiveConfig(ctx.cwd);
   if (state.reviewRound >= effective.maxReviewRounds) {
     return deny(
       `Review round limit reached (${effective.maxReviewRounds}); report the outcome to the user.`,
@@ -243,7 +245,7 @@ export async function commitHandoff(
     return deny("Orchestrator configuration is invalid. Run /orchestrator config.");
   }
 
-  const executor = effective.executor;
+  let executor = effective.executor;
   if (
     executor.provider === "" ||
     executor.model === "" ||
@@ -312,25 +314,52 @@ export async function commitHandoff(
 
     // The ask above can wait minutes for the user's answer, and the runtime
     // may move on meanwhile (`/orchestrator off`, a role flip, a review round
-    // consumed elsewhere). Re-read the state and re-run the cheap state gates
-    // before anything is written: a gate that would have refused before the
-    // ask must still refuse after it, with the same refusal text. The ask is
-    // never re-triggered, and the slash-direct path (no hook, no wait) keeps
-    // its single pass unchanged.
-    const fresh = runtime.getState();
+    // consumed elsewhere, a config rewrite, a `/logout`). Re-read the state
+    // and the effective config wholesale and re-run every non-pure gate —
+    // the same set as above, in the same order, with the same refusal texts:
+    // a gate that would have refused before the ask must still refuse after
+    // it. Only the pure-input checks (plan format, task-graph validation)
+    // are not re-run: their inputs cannot change. The ask is never
+    // re-triggered, and the slash-direct path (no hook, no wait) keeps its
+    // single pass unchanged. `state`, `effective` and `executor` are
+    // reassigned so the commit segment below derives from the fresh values.
+    state = runtime.getState();
+    effective = runtime.getEffectiveConfig(ctx.cwd);
+    executor = effective.executor;
     if (runtime.pendingOff) {
       return deny("An /orchestrator off is pending; the handoff is refused.");
     }
     if (runtime.userClosed()) {
       return deny("Orchestration was closed by the user; run /orchestrator on to re-activate.");
     }
-    if (fresh.role === null) return deny("Orchestration is not active.");
-    if (fresh.role !== "planner") {
+    if (state.role === null) return deny("Orchestration is not active.");
+    if (state.role !== "planner") {
       return deny("Only the Planner can hand off; finish without tool calls to return control.");
     }
-    if (fresh.reviewRound >= effective.maxReviewRounds) {
+    if (state.reviewRound >= effective.maxReviewRounds) {
       return deny(
         `Review round limit reached (${effective.maxReviewRounds}); report the outcome to the user.`,
+      );
+    }
+    if (!validateEffectiveConfig(effective).valid) {
+      return deny("Orchestrator configuration is invalid. Run /orchestrator config.");
+    }
+    if (
+      executor.provider === "" ||
+      executor.model === "" ||
+      executor.provider === VIRTUAL_PROVIDER
+    ) {
+      return deny("Executor model is not configured. Run /orchestrator config.");
+    }
+    const freshPhysical = ctx.modelRegistry.find(executor.provider, executor.model);
+    if (freshPhysical === undefined) {
+      return deny(
+        `Executor model "${executor.provider}/${executor.model}" was not found in the model catalog. Run /orchestrator config.`,
+      );
+    }
+    if (!ctx.modelRegistry.hasConfiguredAuth(freshPhysical)) {
+      return deny(
+        `No credentials configured for "${executor.provider}" (Executor model). Run /login ${executor.provider}.`,
       );
     }
   }
