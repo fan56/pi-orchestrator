@@ -792,3 +792,179 @@ describe("config overlay - muteIntermediateText toggle row", () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// WP-12 — askStyle / plannerExtraTools rows (Global + Workspace)
+// ---------------------------------------------------------------------------
+
+describe("config overlay - askStyle and plannerExtraTools rows (WP-12)", () => {
+  test("draft provenance: absent leaves are default, configured leaves are global", () => {
+    const draft = buildConfigDraft(file(), "global", CWD);
+    assert.equal(draft.values.askStyle, "");
+    assert.deepEqual(draft.values.plannerExtraTools, []);
+    assert.equal(draft.sources.askStyle, "default");
+    assert.equal(draft.sources.plannerExtraTools, "default");
+
+    const configured = buildConfigDraft(
+      file({ askStyle: "none", plannerExtraTools: ["web_search"] }),
+      "global",
+      CWD,
+    );
+    assert.equal(configured.values.askStyle, "none");
+    assert.deepEqual(configured.values.plannerExtraTools, ["web_search"]);
+    assert.equal(configured.sources.askStyle, "global");
+    assert.equal(configured.sources.plannerExtraTools, "global");
+  });
+
+  test("workspace provenance: an override wins, otherwise the global layer shows through", () => {
+    const overridden = file({
+      askStyle: "none",
+      plannerExtraTools: ["base_tool"],
+      workspaces: { [CWD]: { askStyle: "categories", plannerExtraTools: ["extra_tool"] } },
+    });
+    const draft = buildConfigDraft(overridden, "workspace", CWD);
+    assert.equal(draft.values.askStyle, "categories");
+    assert.deepEqual(draft.values.plannerExtraTools, ["extra_tool"]);
+    assert.equal(draft.sources.askStyle, "workspace");
+    assert.equal(draft.sources.plannerExtraTools, "workspace");
+
+    const inherited = file({ askStyle: "none", plannerExtraTools: ["base_tool"] });
+    const notOverridden = buildConfigDraft(inherited, "workspace", CWD);
+    assert.equal(notOverridden.values.askStyle, "none");
+    assert.deepEqual(notOverridden.values.plannerExtraTools, ["base_tool"]);
+    assert.equal(notOverridden.sources.askStyle, "global");
+    assert.equal(notOverridden.sources.plannerExtraTools, "global");
+  });
+
+  test("draftToPatch emits the WP-06 leaves and null on revert to the default", () => {
+    const draft = buildConfigDraft(file(), "global", CWD);
+    assert.deepEqual(
+      draftToPatch(withValues(draft, { askStyle: "none", plannerExtraTools: ["a", "b"] }), "global"),
+      { askStyle: "none", plannerExtraTools: ["a", "b"] },
+    );
+    const configured = buildConfigDraft(
+      file({ askStyle: "none", plannerExtraTools: ["a"] }),
+      "global",
+      CWD,
+    );
+    assert.deepEqual(
+      draftToPatch(withValues(configured, { askStyle: "", plannerExtraTools: [] }), "global"),
+      { askStyle: null, plannerExtraTools: null },
+    );
+  });
+
+  test("workspace scope emits null (inherit global) when an override is reverted", () => {
+    const config = file({
+      askStyle: "none",
+      plannerExtraTools: ["base_tool"],
+      workspaces: { [CWD]: { askStyle: "categories", plannerExtraTools: ["extra_tool"] } },
+    });
+    const draft = buildConfigDraft(config, "workspace", CWD);
+    assert.deepEqual(
+      draftToPatch(withValues(draft, { askStyle: "none", plannerExtraTools: ["base_tool"] }), "workspace"),
+      { askStyle: null, plannerExtraTools: null },
+    );
+    // An explicit clear that differs from the global list stays concrete.
+    const clear = buildConfigDraft(file({ plannerExtraTools: ["base_tool"] }), "workspace", CWD);
+    assert.deepEqual(
+      draftToPatch(withValues(clear, { plannerExtraTools: [] }), "workspace"),
+      { plannerExtraTools: [] },
+    );
+  });
+
+  test("both rows render in the Global scope and typed values persist", () => {
+    let savedNext: OrchestratorConfigFile | undefined;
+    const store: ConfigOverlayStore = {
+      load: () => ({ config: file(), revision: null }),
+      save: (next) => {
+        savedNext = next;
+        return { ok: true, revision: { mtimeMs: 1, size: 1 } };
+      },
+    };
+    const mounted = mount(store, MODELS, CWD, plainStyleTheme(), 36);
+
+    // Global scope renders both rows with their empty placeholders.
+    const globalText = plainLines(mounted.lines(100)).join("\n");
+    assert.match(globalText, /Ask Style\s+Not set — ask once; "none" = agent decides/);
+    assert.match(globalText, /Planner Extra Tools\s+\(none\)/);
+
+    // askStyle: open the editor, type, commit, save.
+    for (let index = 0; index < 21; index += 1) mounted.key("down");
+    mounted.key("enter");
+    assert.ok(plainLines(mounted.lines(100)).join("\n").includes("Edit Ask Style"));
+    mounted.chars("none");
+    mounted.key("enter");
+    const dirty = plainLines(mounted.lines(100)).join("\n");
+    assert.ok(dirty.includes("[unsaved]"));
+    assert.match(dirty, /Ask Style\s+none/);
+    mounted.chars("s");
+    assert.equal(savedNext?.askStyle, "none");
+    assert.ok(mounted.lines(100).join("\n").includes("Saved"));
+
+    // plannerExtraTools: CSV input commits as a trimmed list.
+    for (let index = 0; index < 22; index += 1) mounted.key("down");
+    mounted.key("enter");
+    assert.ok(plainLines(mounted.lines(100)).join("\n").includes("Edit Planner Extra Tools"));
+    mounted.chars("t1,t2");
+    mounted.key("enter");
+    assert.match(plainLines(mounted.lines(100)).join("\n"), /Planner Extra Tools\s+t1, t2/);
+    mounted.chars("s");
+    assert.deepEqual(savedNext?.plannerExtraTools, ["t1", "t2"]);
+  });
+
+  test("workspace scope shows Inherit global and reverting the text clears the override", () => {
+    const config = file({
+      askStyle: "none",
+      plannerExtraTools: ["base_tool"],
+      workspaces: { [CWD]: { askStyle: "categories", plannerExtraTools: ["extra_tool"] } },
+    });
+    let savedNext: OrchestratorConfigFile | undefined;
+    const store: ConfigOverlayStore = {
+      load: () => ({ config, revision: null }),
+      save: (next) => {
+        savedNext = next;
+        return { ok: true, revision: { mtimeMs: 1, size: 1 } };
+      },
+    };
+    const mounted = mount(store, MODELS, CWD, plainStyleTheme(), 36);
+    mounted.key("tab"); // Workspace scope: cursor resets to row 0.
+
+    // Overridden rows show the workspace value with a [workspace] source;
+    // reverting to the global layer's value marks them Inherit global.
+    for (let index = 0; index < 21; index += 1) mounted.key("down");
+    assert.match(plainLines(mounted.lines(100)).join("\n"), /Ask Style\s+categories\s+\[workspace\]/);
+    mounted.key("down");
+    assert.match(
+      plainLines(mounted.lines(100)).join("\n"),
+      /Planner Extra Tools\s+extra_tool\s+\[workspace\]/,
+    );
+    mounted.key("up");
+
+    // The editor starts from the current value; Esc cancels unchanged.
+    mounted.key("enter");
+    const editor = plainLines(mounted.lines(100)).join("\n");
+    assert.ok(editor.includes("Edit Ask Style"));
+    assert.ok(editor.includes("categories_"));
+    mounted.key("escape");
+    assert.ok(!plainLines(mounted.lines(100)).join("\n").includes("[unsaved]"));
+
+    // Clear the buffer, type the global value back, commit, save: the
+    // override leaf is deleted so the global layer supplies askStyle.
+    mounted.key("enter");
+    for (let index = 0; index < 10; index += 1) mounted.key("backspace");
+    mounted.chars("none");
+    mounted.key("enter");
+    // Source annotations reflect the on-disk snapshot until the save lands.
+    assert.match(plainLines(mounted.lines(100)).join("\n"), /Ask Style\s+none\s+\[workspace\]/);
+    mounted.chars("s");
+    const savedOverride = savedNext?.workspaces?.[CWD];
+    assert.equal(savedOverride?.askStyle, undefined, "the override is cleared (inherit global)");
+    assert.deepEqual(savedOverride?.plannerExtraTools, ["extra_tool"], "unrelated leaves survive");
+    // After the save the rebuilt draft shows the inherited global value.
+    assert.match(
+      plainLines(mounted.lines(100)).join("\n"),
+      /Ask Style\s+none\s+\[global\]/,
+      "the row shows the inherited global value after the save",
+    );
+  });
+});
