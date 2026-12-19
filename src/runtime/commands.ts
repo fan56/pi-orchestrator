@@ -310,6 +310,9 @@ export function registerOrchestratorCommands(
       };
       pi.appendEntry(ENTRY_ROLE, entry);
       runtime.applyCommittedEntry(ctx.sessionManager.getBranch().at(-1));
+      // WP-13b (M8): the immediate off is one of the four unified off
+      // landing points; clear every session-scoped feature field.
+      runtime.resetSessionScopedState();
       await switchToPhysicalFallback(pi, runtime, ctx);
       runtime.setHiddenThinkingActive(ctx.ui, false);
       runtime.requestRender();

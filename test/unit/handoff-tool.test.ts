@@ -386,6 +386,24 @@ describe("orchestrator_handoff plain path and gates", () => {
     assert.equal(h.notices.length, 0);
   });
 
+  // WP-13b: a session the user closed with off stays closed — the refusal
+  // names the reason instead of the generic "not active".
+  test("a user-closed (off after activation) session refuses the handoff", async () => {
+    const h = makeHarness();
+    const activate = h.branch[0]!;
+    const off = roleEntry("off", null, { prev: "planner" });
+    h.runtime.rehydrateFromBranch([activate, off]);
+    h.branch.length = 0;
+    h.branch.push(activate, off);
+
+    const result = await h.execute({ plan: PLAN });
+
+    assert.equal(result.isError, true);
+    assert.ok(textOf(result).includes("closed by the user"));
+    assert.equal(roleEntryCount(h.branch), 2);
+    assert.equal(h.notices.length, 0);
+  });
+
   test("beforeFirstHandoff returning true aborts: isError, no entry, hook got the signal", async () => {
     const controller = new AbortController();
     const h = makeHarness(async (_ctx, signal) => {

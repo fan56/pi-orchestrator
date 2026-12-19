@@ -46,7 +46,12 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { buildClosedCardSnapshot, isExecutorFailure } from "../core/fold.ts";
 import type { MutableOrchestratorState, ToolResultLike } from "../core/fold.ts";
-import { plannerDenialReason, effectivePlannerExtraTools } from "../core/policy.ts";
+import {
+  effectivePlannerExtraTools,
+  executorDenialReason,
+  isOrchestratorOwnedToolName,
+  plannerDenialReason,
+} from "../core/policy.ts";
 import {
   executorStateNotice,
   NOTICES,
@@ -692,6 +697,11 @@ export function registerOrchestratorHooks(
    * that cannot be proven new is skipped rather than re-billed (dsh parity).
    */
   function classifyUserTurn(prompt: string): void {
+    // WP-13b: a pending off or a user-closed session never bills the decision
+    // layer. The guard MUST sit before the de-dup marker below — the marker
+    // maps deliberately survive an off, so a marked-but-skipped message
+    // would never be classified after a later re-activation.
+    if (runtime.pendingOff || runtime.userClosed()) return;
     const caller = callbacks.decisionCaller?.();
     if (caller === undefined || caller === null) return;
     const messageId = promptIdentity(prompt);
@@ -960,6 +970,8 @@ export function registerOrchestratorHooks(
     if (runtime.pendingOff) {
       runtime.pendingOff = false;
       runtime.finalReview = false;
+      // WP-13b (M8): unified off landing — clear every session-scoped field.
+      runtime.resetSessionScopedState();
       const state = runtime.getState();
       if (state.role !== null) {
         appendRole(
@@ -985,7 +997,16 @@ export function registerOrchestratorHooks(
     let state = runtime.getState();
     let justActivated = false;
 
-    if (state.role === null && (callbacks.isVirtualModel(ctx.model) || pendingActivate)) {
+    // WP-13b (H3): a session the user explicitly closed with off must not
+    // silently re-activate just because the virtual model is still selected
+    // (physical fallback failed). An explicit `/orchestrator on`
+    // (`pendingActivate`) always activates; an explicit `model_select` of
+    // the virtual model writes its own activate entry before this point, so
+    // `userClosed()` never gates that path.
+    if (
+      state.role === null &&
+      (pendingActivate || (callbacks.isVirtualModel(ctx.model) && !runtime.userClosed()))
+    ) {
       const failure = precheckFailure(await callbacks.validateActivationPreconditions(ctx));
       if (failure !== null) {
         // P1-4: warn only. Returning a `message` would write a dirty custom
@@ -1262,8 +1283,21 @@ export function registerOrchestratorHooks(
     // P1-4: fall back to the committed role when no step lock is present.
     const effectiveRole = runtime.stepRole ?? state.role;
 
+    // WP-13b: while a streaming off is pending the loop is closing — a
+    // handoff would open a run the off must immediately close and an ask
+    // could never reach the user, so every orchestration-owned tool is
+    // refused outright.
+    if (runtime.pendingOff && isOrchestratorOwnedToolName(event.toolName)) {
+      return {
+        block: true,
+        reason: "An /orchestrator off is pending; orchestration tools are refused.",
+      };
+    }
+
     // Planner positive allowlist. Applies to nested (`parentToolCallId`) calls
     // too — `plannerDenialReason` returns `string | null`, so `!== null` blocks.
+    // It also denies `orchestrator_task_update` (the Executor's reporting tool
+    // is deliberately not on the Planner allowlist, sync-v2 §4.4).
     if (effectiveRole === "planner") {
       const denial = plannerDenialReason(event.toolName, event.input);
       if (denial !== null) return { block: true, reason: denial };
@@ -1288,6 +1322,14 @@ export function registerOrchestratorHooks(
 
     if (effectiveRole === "executor" && event.toolName === "orchestrator_handoff") {
       return { block: true, reason: "orchestrator_handoff is only available to Planner." };
+    }
+
+    // WP-13b (M10a): role gate — the Executor never addresses the user
+    // directly; `executorDenialReason` routes the question back to the
+    // Planner. Single check, trivially revertable.
+    if (effectiveRole === "executor") {
+      const denial = executorDenialReason(event.toolName);
+      if (denial !== null) return { block: true, reason: denial };
     }
 
     // C-07 (design §3.3): during the final review the chain has no
@@ -1390,6 +1432,9 @@ export function registerOrchestratorHooks(
       runtime.pendingOff = false;
       runtime.finalReview = false;
       lateInputDuringFinalReview = false;
+      // WP-13b (M8): unified off landing — clear every session-scoped field
+      // on both hosts (durable direct write and stable draft return).
+      runtime.resetSessionScopedState();
       const offData = roleData(null, "off", {
         plan: null,
         notes: null,
@@ -1724,6 +1769,8 @@ export function registerOrchestratorHooks(
     if (runtime.pendingOff) {
       runtime.pendingOff = false;
       runtime.finalReview = false;
+      // WP-13b (M8): unified off landing — clear every session-scoped field.
+      runtime.resetSessionScopedState();
       const state = runtime.getState();
       if (state.role !== null) {
         appendRole(

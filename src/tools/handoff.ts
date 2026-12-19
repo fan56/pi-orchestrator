@@ -178,9 +178,11 @@ export async function commitHandoff(
   if (runtime.pendingOff) {
     return deny("An /orchestrator off is pending; the handoff is refused.");
   }
-  // TODO(WP-13b): also refuse when the user closed the session — add
-  // `runtime.userClosed()` (role === null && reason === "off" && prev !== null)
-  // to this check once WP-13b provides the method.
+  // WP-13b: a session the user closed with off stays closed — the handoff
+  // must not re-enter an orchestration the user explicitly ended.
+  if (runtime.userClosed()) {
+    return deny("Orchestration was closed by the user; run /orchestrator on to re-activate.");
+  }
   if (state.role === null) return deny("Orchestration is not active.");
   if (state.role !== "planner") {
     return deny("Only the Planner can hand off; finish without tool calls to return control.");

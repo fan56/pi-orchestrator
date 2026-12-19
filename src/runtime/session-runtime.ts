@@ -319,15 +319,50 @@ export class SessionRuntime {
   }
 
   /**
+   * WP-13b (M8): unified clear of every session-scoped feature field.
+   * Called by ALL FOUR off landing points (`commands.ts` immediate off and
+   * the `pendingOff` branches in `turn_end` / `before_agent_start` /
+   * `agent_settled`) so a streaming off clears the same fields as an
+   * immediate one, and — via `resetFeatureFields()` — by the session
+   * lifecycle events alongside the compat line's `resetRunTracking()`.
+   * `classifiedMessageIds` / `goalAskedMessageIds` are deliberately NOT
+   * cleared: the de-dup markers must survive an off so a re-presented
+   * prompt is never re-billed (sync-v2 §4.9).
+   */
+  resetSessionScopedState(): void {
+    this.taskRun = null;
+    this.decisionStyle = null;
+    this.pendingAbortResume = null;
+    this.resumePending = false;
+    this.scopeViolations = [];
+  }
+
+  /**
    * Clear the feature-line session-scoped fields (`taskRun` /
    * `decisionStyle`). Called from the same session lifecycle events as
    * `resetRunTracking()` (`session_start` / `session_tree` /
    * `session_shutdown`); kept separate so the compatibility line's
-   * run-tracking reset keeps its own semantics.
+   * run-tracking reset keeps its own semantics. WP-13b: delegates to
+   * `resetSessionScopedState()` so lifecycle events clear the full set.
    */
   resetFeatureFields(): void {
-    this.taskRun = null;
-    this.decisionStyle = null;
+    this.resetSessionScopedState();
+  }
+
+  /**
+   * WP-13b (H3): true only when the user explicitly closed an ACTIVE
+   * orchestration with off. The fold's INITIAL state also carries
+   * `reason: "off"` (`createInitialState()`), so
+   * `role === null && reason === "off"` alone would misjudge a fresh or
+   * never-activated session as closed and wrongly suppress auto-activation.
+   * The discriminator is `prev`: every off entry the runtime writes records
+   * the role it closed (non-null — off entries are only written while a
+   * role is active), while the initial state and every activate entry
+   * carry `prev === null`.
+   */
+  userClosed(): boolean {
+    const state = this.getState();
+    return state.role === null && state.reason === "off" && state.prev !== null;
   }
 
   // -------------------------------------------------------------------------
