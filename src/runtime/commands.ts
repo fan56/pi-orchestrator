@@ -137,16 +137,17 @@ function decisionStatusLine(stats: DecisionStats | undefined): string {
 /**
  * WP-15 status value for `Decision style:`. The session's first-ask result
  * (`runtime.decisionStyle`, sync-v2 §4.8) wins over the configured `askStyle`;
- * the ask already happened, so an unanswered degrade and an explicit empty
- * selection both read as `none` for the rest of the session. Without either,
- * the next first handoff asks once.
+ * an unanswered degrade (cancelled / timed-out panel, no UI) reads as
+ * "not answered (no more asks this session)", distinct from an explicit empty
+ * selection's `none`. Without either, the next first handoff asks once.
  */
 function decisionStyleStatusValue(runtime: SessionRuntime, askStyle: string): string {
   const session = runtime.decisionStyle;
   if (session !== null) {
-    return session.answered && session.categories.length > 0
-      ? session.categories.join(", ")
-      : "none";
+    if (!session.answered) {
+      return "not answered (no more asks this session)";
+    }
+    return session.categories.length > 0 ? session.categories.join(", ") : "none";
   }
   const configured = styleFromAskStyle(askStyle);
   if (configured === undefined) return "not set (asks once)";

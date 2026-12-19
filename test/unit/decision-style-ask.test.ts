@@ -279,6 +279,76 @@ describe("createBeforeFirstHandoff", () => {
     assert.equal(t.runtime.decisionStyle, null);
   });
 
+  test("an abort DURING the panel wait aborts, resolves the row cancelled and writes no config", async () => {
+    const t = track(tempRuntime());
+    const { roleEntry } = (() => {
+      let sequence = 0;
+      return {
+        roleEntry: (): Record<string, unknown> => {
+          sequence += 1;
+          return {
+            type: "custom",
+            customType: ENTRY_ROLE,
+            id: `role-${sequence}`,
+            timestamp: sequence * 100,
+            data: { v: 1, role: "planner", reason: "activate", plan: null, notes: null, reviewRound: 0, prev: null, selection: null },
+          };
+        },
+      };
+    })();
+    t.runtime.rehydrateFromBranch([roleEntry()]);
+    assert.equal(t.runtime.getState().role, "planner");
+
+    const controller = new AbortController();
+    // The panel stays open until the abort reaches it: unlike `stubCtx`, this
+    // stub honors `ui.custom`'s `onHandle` like the real host, where
+    // `runAskOverlay`'s abort listener closes the panel through `handle.hide()`
+    // and resolves it cancelled. Without `onHandle` a no-timeout ask can never
+    // observe the signal (the helper awaits the panel promise directly).
+    let calls = 0;
+    const ui = {
+      custom: (
+        factory: (
+          tui: unknown,
+          theme: unknown,
+          keybindings: unknown,
+          done: (result: AskOverlayResult) => void,
+        ) => unknown,
+        options?: { onHandle?: (handle: { hide(): void }) => void },
+      ): Promise<AskOverlayResult> => {
+        calls += 1;
+        return new Promise<AskOverlayResult>((resolve) => {
+          factory(undefined, undefined, undefined, resolve);
+          options?.onHandle?.({ hide: () => resolve({ cancelled: true, answers: [] }) });
+        });
+      },
+    };
+    const ctx = {
+      hasUI: true,
+      mode: "tui",
+      cwd: t.dir,
+      ui,
+    } as unknown as ExtensionToolContext & CtxHandle;
+    (ctx as CtxHandle).calls = () => calls;
+
+    const pending = createBeforeFirstHandoff(stubPi(), t.runtime)(ctx, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(ctx.calls(), 1, "the panel is open while the signal is still live");
+    controller.abort();
+
+    const aborted = await pending;
+
+    assert.equal(aborted, true, "the in-flight abort must abort the handoff");
+    assert.equal(t.runtime.decisionStyle, null, "an aborted ask must not record a session style");
+    const card = t.runtime.getState().activeCard;
+    assert.ok(card !== null && card.kind === "phase");
+    assert.equal(card.card.asks.length, 1);
+    assert.equal(card.card.asks[0].callId, DECISION_STYLE_ASK_CALL_ID);
+    assert.equal(card.card.asks[0].items[0].status, "cancelled", "the pending row must be resolved");
+    assert.equal(card.card.asks[0].items[0].answer, null);
+    assert.equal(existsSync(t.configPath), false, "no config write on an in-flight abort");
+  });
+
   test("the ask registers a pending phase-card row under the fixed callId and resolves it in place", async () => {
     const t = track(tempRuntime());
     const { roleEntry } = (() => {

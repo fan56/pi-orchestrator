@@ -495,9 +495,14 @@ describe("composition root wiring (WP-15)", () => {
     assert.equal(file.askStyle ?? "", "", "a cancelled ask must not persist askStyle");
 
     // Same session: the second handoff attempt must not pop the panel again.
+    // A NEW user turn clears the plan (`applyUserTurnTransition`), so the next
+    // handoff is a REAL first handoff and the hook actually runs — the
+    // unanswered session style alone must keep the panel closed.
+    await harness.dispatchBeforeAgentStart("user", "next request in the same session");
     const sentinel = { cancelled: false, answers: [] };
     harness.uiCustomResultQueue.push(sentinel);
-    await executeHandoff(harness);
+    const second = await executeHandoff(harness);
+    assert.notEqual(second.isError, true, "the second first-handoff must proceed");
     assert.equal(harness.uiCustomResultQueue.length, 1, "no second ask in this session");
     assert.equal(harness.uiCustomResultQueue[0], sentinel, "the sentinel must stay unconsumed");
   });
@@ -530,8 +535,8 @@ describe("composition root wiring (WP-15)", () => {
       "a configured category list must render as its categories",
     );
     assert.ok(
-      harness.notifications.some((n) => n.message.includes("Planner extra tools: ctx7")),
-      "the effective planner extra tools must be listed",
+      harness.notifications.some((n) => /^Planner extra tools: ctx7$/m.test(n.message)),
+      "the effective planner extra tools must be listed as the full line (no `read`)",
     );
   });
 
@@ -542,6 +547,26 @@ describe("composition root wiring (WP-15)", () => {
     assert.ok(
       harness.notifications.some((n) => n.message.includes("Decision style: none")),
       "the configured `none` must pass through as-is",
+    );
+  });
+
+  test("status: an unanswered first ask is distinct from an explicit none", async () => {
+    const harness = harnessWithConfig({});
+    await plannerFirstPass(harness);
+
+    harness.uiCustomResultQueue.push({ cancelled: true, answers: [] });
+    await executeHandoff(harness);
+
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) =>
+        n.message.includes("Decision style: not answered (no more asks this session)"),
+      ),
+      "a cancelled ask must read as `not answered (no more asks this session)`",
+    );
+    assert.ok(
+      !harness.notifications.some((n) => /Decision style: none\b/m.test(n.message)),
+      "an unanswered ask must NOT render as a bare `none` (cancel writes no config)",
     );
   });
 

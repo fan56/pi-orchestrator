@@ -3,7 +3,8 @@ import { describe, test } from "node:test";
 
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 
-import { askUserQuestions } from "../../src/tools/ask-user-question.ts";
+import { askUserQuestions, createAskUserQuestionTool } from "../../src/tools/ask-user-question.ts";
+import type { AskUserQuestionDetails } from "../../src/tools/ask-user-question.ts";
 import type { AskOverlayResult } from "../../src/tui/ask-overlay.ts";
 
 /**
@@ -231,5 +232,66 @@ describe("askUserQuestions", () => {
 
     assert.equal(result.status, "cancelled");
     assert.equal(ctx.hides(), 1);
+  });
+});
+
+// --- R-2 on the tool side: the two execute-path catches must swallow a
+// --- rejecting UI stack and return the cancelled result instead of throwing.
+
+describe("createAskUserQuestionTool execute UI-failure fallbacks", () => {
+  const toolRuntime = {
+    getState: () => ({ role: "planner" as const }),
+    recordAskBatch: () => {},
+  };
+
+  function execute(ctx: ExtensionToolContext): Promise<{ details?: AskUserQuestionDetails; isError?: boolean }> {
+    const tool = createAskUserQuestionTool(toolRuntime);
+    return tool.execute("ask-tool-fallback", { questions: QUESTIONS }, undefined, undefined, ctx);
+  }
+
+  test("rpc path: a rejecting ui.select must not throw and yields the cancelled result", async () => {
+    let selectCalls = 0;
+    const ui = {
+      select: () => {
+        selectCalls += 1;
+        return Promise.reject(new Error("rpc pipe broke"));
+      },
+      input: () => Promise.reject(new Error("rpc pipe broke")),
+    };
+    const ctx = { hasUI: true, mode: "rpc", ui } as unknown as ExtensionToolContext;
+
+    const result = await execute(ctx);
+
+    assert.equal(result.isError, undefined, "the rejection must be swallowed, not surfaced");
+    assert.equal(result.details?.cancelled, true);
+    assert.deepEqual(result.details?.answers, []);
+    assert.equal(result.details?.reason, "user-cancelled");
+    assert.equal(selectCalls, 1, "the select path was reached exactly once");
+  });
+
+  test("tui path: a rejecting overlay AND select chain must not throw and yields the cancelled result", async () => {
+    let customCalls = 0;
+    let selectCalls = 0;
+    const ui = {
+      custom: () => {
+        customCalls += 1;
+        return Promise.reject(new Error("overlay blew up"));
+      },
+      select: () => {
+        selectCalls += 1;
+        return Promise.reject(new Error("rpc pipe broke"));
+      },
+      input: () => Promise.reject(new Error("rpc pipe broke")),
+    };
+    const ctx = { hasUI: true, mode: "tui", ui } as unknown as ExtensionToolContext;
+
+    const result = await execute(ctx);
+
+    assert.equal(result.isError, undefined, "the rejection must be swallowed, not surfaced");
+    assert.equal(result.details?.cancelled, true);
+    assert.deepEqual(result.details?.answers, []);
+    assert.equal(result.details?.reason, "user-cancelled");
+    assert.equal(customCalls, 1, "the overlay path was tried exactly once");
+    assert.equal(selectCalls, 1, "the select fallback was reached exactly once");
   });
 });
