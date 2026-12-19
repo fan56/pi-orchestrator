@@ -309,6 +309,30 @@ export async function commitHandoff(
         true,
       );
     }
+
+    // The ask above can wait minutes for the user's answer, and the runtime
+    // may move on meanwhile (`/orchestrator off`, a role flip, a review round
+    // consumed elsewhere). Re-read the state and re-run the cheap state gates
+    // before anything is written: a gate that would have refused before the
+    // ask must still refuse after it, with the same refusal text. The ask is
+    // never re-triggered, and the slash-direct path (no hook, no wait) keeps
+    // its single pass unchanged.
+    const fresh = runtime.getState();
+    if (runtime.pendingOff) {
+      return deny("An /orchestrator off is pending; the handoff is refused.");
+    }
+    if (runtime.userClosed()) {
+      return deny("Orchestration was closed by the user; run /orchestrator on to re-activate.");
+    }
+    if (fresh.role === null) return deny("Orchestration is not active.");
+    if (fresh.role !== "planner") {
+      return deny("Only the Planner can hand off; finish without tool calls to return control.");
+    }
+    if (fresh.reviewRound >= effective.maxReviewRounds) {
+      return deny(
+        `Review round limit reached (${effective.maxReviewRounds}); report the outcome to the user.`,
+      );
+    }
   }
 
   const truncated = plan.length > PLAN_MAX_CHARS;
@@ -462,8 +486,11 @@ export function createHandoffTool(
  * which is already present as the skill block in the user message (C-3: the
  * Executor has no slash-invocation tool, so the plan points at that block
  * instead of a `/skill:` gesture). S-10: the user-supplied arguments are
- * flattened to a single line (whitespace runs folded to spaces, trimmed) so
- * newlines or tag-like fragments cannot break the plan/tail tag structure.
+ * flattened to a single line (whitespace runs folded to spaces, trimmed), so
+ * newlines in them cannot break the plan's section structure. They are NOT
+ * escaped: a tag-like fragment in the arguments (e.g. a `</plan>`-shaped
+ * closing tag) reaches the model's prompt as literal tag-like text inside the
+ * plan/tail.
  */
 export function skillRunPlan(name: string, args: string): string {
   const skill = name.trim();

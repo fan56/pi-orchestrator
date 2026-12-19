@@ -498,7 +498,7 @@ test("switching to a physical model during the review clears the settled task ru
 // S-1: an abandoned ledger must not survive into the next review
 // ---------------------------------------------------------------------------
 
-test("executor Stop, a new user turn and a no-tasks handoff leave no stale <task_results> in the review tail (S-1)", async () => {
+test("executor Stop, a new user turn (which clears the ledger), then a no-tasks handoff leave no stale <task_results> in the review tail (S-1)", async () => {
   const { harness, runtime } = await setup();
   try {
     await handOffTasks(harness, [task("task-a", [], ["src/**"]), task("task-b", ["task-a"], ["src/b/**"])]);
@@ -515,7 +515,7 @@ test("executor Stop, a new user turn and a no-tasks handoff leave no stale <task
     assert.equal(
       runtime.taskRun,
       null,
-      "S-1: a handoff without a task graph clears the stale ledger",
+      "S-1: the new user turn already cleared the stale ledger; the no-tasks handoff keeps it clear",
     );
 
     await settleIntoReview(harness);
@@ -525,6 +525,49 @@ test("executor Stop, a new user turn and a no-tasks handoff leave no stale <task
       !tail.includes("<task_results>"),
       "the abandoned task graph must not render into the new review",
     );
+  } finally {
+    harness.dispose();
+  }
+});
+
+// S-1, send-back variant: a review send-back (no new user turn) whose new
+// plan carries NO task graph goes through the handoff tool alone — the tool's
+// `runtime.taskRun = null` is then the only thing clearing the settled
+// ledger, so the next review tail must not render the abandoned graph.
+test("a review send-back handoff without a task graph clears the settled ledger; the next review tail carries no stale <task_results>", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await handOffTasks(harness, [task("task-a", [], ["src/**"]), task("task-b", ["task-a"], ["src/b/**"])]);
+    await executeTaskUpdate(harness, { id: "task-a", status: "running" });
+
+    // The Executor stops mid-run and the settle boundary opens the planner
+    // review; the ledger is settled, not cleared.
+    await settleIntoReview(harness);
+    assert.ok(runtime.taskRun !== null, "the review keeps the settled ledger open");
+
+    // The planner review step begins (a continuation segment, NOT a new user
+    // turn — no `before_agent_start`), then the review sends the plan back
+    // WITHOUT a task graph: only the handoff tool can clear the ledger here.
+    await harness.dispatchTurnStart();
+    const result = await executeHandoff(harness, {
+      plan: PLAN,
+      notes: "drop the task graph, run the work serially",
+    });
+    assert.notEqual(result.isError, true, `handoff failed: ${JSON.stringify(result.content)}`);
+    assert.equal(
+      runtime.taskRun,
+      null,
+      "S-1: the send-back no-tasks handoff clears the settled ledger",
+    );
+
+    await settleIntoReview(harness);
+    const tail = await tailStateOf(harness);
+    assert.match(tail, /<orchestrator-state role="planner" mode="review">/);
+    assert.ok(
+      !tail.includes("<task_results>"),
+      "the abandoned task graph must not render into the next review",
+    );
+    assert.ok(!tail.includes("task-a"), "the old task ids are gone from the tail");
   } finally {
     harness.dispose();
   }

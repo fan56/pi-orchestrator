@@ -523,6 +523,41 @@ describe("orchestrator_handoff plain path and gates", () => {
     assert.equal(h.notices.length, 0);
     assert.equal(existsSync(artifactPath(h.sessionId, 0)), false, "no artifact after the abort");
   });
+
+  // R-3 stale state: the first-ask hook can wait minutes for the user's
+  // answer. A gate (`/orchestrator off` here) that fires while the ask is
+  // pending must still refuse after the user answers "continue" — the
+  // pre-ask state snapshot must not commit a handoff the gates now deny.
+  test("a gate raised while the first-ask hook is pending still refuses after it resolves to continue", async () => {
+    let openAsk: (() => void) | undefined;
+    const askOpened = new Promise<void>((resolve) => {
+      openAsk = resolve;
+    });
+    let answerAsk: (() => void) | undefined;
+    const answer = new Promise<boolean>((resolve) => {
+      answerAsk = () => resolve(false);
+    });
+    const h = makeHarness(async () => {
+      openAsk!();
+      return answer;
+    });
+
+    const pending = h.execute({ plan: PLAN });
+    await askOpened;
+
+    // The user runs `/orchestrator off` while the panel is open, THEN
+    // answers the ask with "continue".
+    h.runtime.pendingOff = true;
+    answerAsk!();
+
+    const result = await pending;
+    assert.equal(result.isError, true, "the handoff must be refused after the wait");
+    assert.ok(textOf(result).includes("off is pending"), "same refusal text as the pre-ask gate");
+    assert.equal(roleEntryCount(h.branch), 1, "no role entry is written after the wait");
+    assert.equal(h.notices.length, 0, "no executor anchor notice after the wait");
+    assert.equal(h.runtime.taskRun, null, "no ledger after the wait");
+    assert.equal(h.runtime.getState().role, "planner", "the runtime stays the Planner");
+  });
 });
 
 // ---------------------------------------------------------------------------
