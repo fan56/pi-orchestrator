@@ -166,4 +166,6 @@ jobs:
             PI_OFFLINE=1 npm run smoke
 
       - name: Durable e2e smoke
-        run: PI_OFFLINE=1 npm run smoke:durable
+        run: |
+          PI_SMOKE_HOST_BIN="$RUNNER_TEMP/pdt/node_modules/@aiwayds/pi-durable-tui" \
+            PI_OFFLINE=1 npm run smoke:durable
