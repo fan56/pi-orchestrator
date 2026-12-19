@@ -30,6 +30,44 @@ interface StubHandle {
   calls: () => number;
 }
 
+interface PanelSpy {
+  calls: () => number;
+  hides: () => number;
+}
+
+/**
+ * Stub whose `ui.custom` emulates the real host wiring: the factory runs with a
+ * `done` that settles the returned promise, and `onHandle` receives a handle
+ * whose `hide()` calls are recorded. Tests observe a programmatic panel close
+ * (timeout / caller abort) through `hides()`.
+ */
+function stubPanelCtx(): ExtensionToolContext & PanelSpy {
+  let calls = 0;
+  let hides = 0;
+  const ui = {
+    custom: (
+      factory: (
+        tui: unknown,
+        theme: unknown,
+        keybindings: unknown,
+        done: (result: AskOverlayResult) => void,
+      ) => unknown,
+      options?: { onHandle?: (handle: { hide(): void }) => void },
+    ): Promise<AskOverlayResult> => {
+      calls += 1;
+      const promise = new Promise<AskOverlayResult>((resolve) => {
+        factory(undefined, undefined, undefined, resolve);
+      });
+      options?.onHandle?.({ hide: () => { hides += 1; } });
+      return promise;
+    },
+  };
+  const ctx = { hasUI: true, mode: "tui", ui } as unknown as ExtensionToolContext & PanelSpy;
+  ctx.calls = () => calls;
+  ctx.hides = () => hides;
+  return ctx;
+}
+
 /** Build a fake tool context whose `ui.custom` resolves via `impl`. */
 function stubCtx(impl: () => Promise<AskOverlayResult>): ExtensionToolContext & StubHandle {
   let calls = 0;
@@ -108,5 +146,51 @@ describe("askUserQuestions", () => {
     assert.equal(result.status, "unavailable");
     assert.deepEqual(result.answers, {});
     assert.equal(calls, 0);
+  });
+
+  // --- WP-11b: the panel is closed when the helper settles without an answer ---
+
+  test("WP-11b: timeoutMs hides the still-visible panel before reporting timeout", async () => {
+    const ctx = stubPanelCtx();
+
+    const result = await askUserQuestions(ctx, QUESTIONS, { timeoutMs: 20 });
+
+    assert.equal(result.status, "timeout");
+    assert.deepEqual(result.answers, {});
+    assert.equal(ctx.calls(), 1);
+    assert.equal(ctx.hides(), 1);
+  });
+
+  test("WP-11b: an aborting caller signal hides the still-visible panel and yields cancelled", async () => {
+    const ctx = stubPanelCtx();
+    const controller = new AbortController();
+
+    const pending = askUserQuestions(ctx, QUESTIONS, { signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(ctx.calls(), 1);
+    assert.equal(ctx.hides(), 0);
+
+    controller.abort();
+    const result = await pending;
+
+    assert.equal(result.status, "cancelled");
+    assert.deepEqual(result.answers, {});
+    assert.equal(ctx.hides(), 1);
+  });
+
+  test("WP-11b: without timeoutMs the helper never hides the panel on its own", async () => {
+    const ctx = stubPanelCtx();
+    const controller = new AbortController();
+
+    const pending = askUserQuestions(ctx, QUESTIONS, { signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(ctx.calls(), 1);
+    assert.equal(ctx.hides(), 0);
+
+    controller.abort();
+    const result = await pending;
+
+    assert.equal(result.status, "cancelled");
+    assert.equal(ctx.hides(), 1);
   });
 });

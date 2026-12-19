@@ -297,7 +297,8 @@ function foldHelperAnswers(
  *
  * Multi-select answers fold into `{ selected, custom }`; an already-aborted
  * `signal` yields `"cancelled"`; `!ctx.hasUI` yields `"unavailable"` without
- * blocking; a `timeoutMs` deadline that elapses first yields `"timeout"`.
+ * blocking; a `timeoutMs` deadline that elapses first closes the still-visible
+ * panel and yields `"timeout"`.
  * `createAskUserQuestionTool` keeps its signature and behavior unchanged.
  */
 export async function askUserQuestions(
@@ -311,15 +312,24 @@ export async function askUserQuestions(
   if (signal?.aborted) return { status: "cancelled", answers: {} };
 
   const normalized = normalizeQuestions(questions);
+  // WP-11b: helper-owned close signal. Both host versions (1.8 / 1.10) expose
+  // programmatic panel close only through the abort listener `runAskOverlay`
+  // registers with `ui.custom`'s `onHandle`, so a timeout closes the panel by
+  // aborting this controller on the merged signal.
+  const closePanel = new AbortController();
+  const panelSignal = signal === undefined
+    ? closePanel.signal
+    : AbortSignal.any([signal, closePanel.signal]);
+
   let pending: Promise<AskOverlayResult>;
   if (ctx.mode === "rpc") {
-    pending = collectViaSelect(ctx.ui, normalized, signal);
+    pending = collectViaSelect(ctx.ui, normalized, panelSignal);
   } else {
-    pending = runAskOverlay(ctx.ui, normalized, signal)
+    pending = runAskOverlay(ctx.ui, normalized, panelSignal)
       .catch(() => undefined)
       .then((overlay) =>
         overlay === undefined || overlay === null || typeof overlay.cancelled !== "boolean"
-          ? collectViaSelect(ctx.ui, normalized, signal)
+          ? collectViaSelect(ctx.ui, normalized, panelSignal)
           : overlay,
       );
   }
@@ -330,7 +340,11 @@ export async function askUserQuestions(
   const deadline: Promise<"timeout"> | undefined = options.timeoutMs === undefined
     ? undefined
     : new Promise((resolve) => {
-        timer = setTimeout(() => resolve("timeout"), options.timeoutMs);
+        timer = setTimeout(() => {
+          // Shut the still-visible panel down first, then report the timeout.
+          closePanel.abort();
+          resolve("timeout");
+        }, options.timeoutMs);
       });
 
   try {
@@ -339,6 +353,8 @@ export async function askUserQuestions(
       ? { status: "timeout", answers: {} }
       : foldHelperAnswers(normalized, outcome);
   } finally {
+    // Belt and braces: never leave the panel open once the helper settles.
+    closePanel.abort();
     if (timer !== undefined) clearTimeout(timer);
   }
 }
