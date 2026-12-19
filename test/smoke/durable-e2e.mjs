@@ -24,7 +24,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { resolveDurableCliEntry } from "../../scripts/host-resolver.mjs";
 import {
@@ -57,6 +57,16 @@ const PLAN =
   "# Durable e2e smoke plan\n\n## Goal\nRead the seed file and confirm its content.\n\n## Steps\n1. Read seed.txt.\n2. Report the file content.\n\n## Verification\n1. seed.txt was read successfully.";
 
 const TASK = "Run the durable e2e smoke task: read seed.txt and report its content.";
+
+// C-10b queued input timing scenario: a second user message is queued via RPC
+// while the executor's first response is held by the mock; afterwards every
+// post-settle request is logged to measure A-1 (compensation vs first request
+// order) and A-2 (does the host start a follow-up run carrying the marker).
+const MARKER_TEXT = "QUEUED-INPUT-MARKER";
+const QUEUED_MESSAGE = `${MARKER_TEXT} follow-up: also report the byte size of seed.txt.`;
+const FLUSH_PROBE_TEXT = "FLUSH-PROBE: report the current orchestrator session state.";
+const PLAN_FOLLOWUP =
+  "# Durable e2e queued follow-up plan\n\n## Goal\nReport the byte size of seed.txt.\n\n## Steps\n1. Report the size.\n\n## Verification\n1. The size was reported.";
 
 /**
  * Resolve the pi-durable-tui CLI entry: PI_SMOKE_HOST_BIN (file or package
@@ -165,6 +175,391 @@ function createRpcSession(child) {
 }
 
 const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+
+// ---------------------------------------------------------------------------
+// C-10b queued input timing scenario helpers
+// ---------------------------------------------------------------------------
+function requestRole(body) {
+  const sys = systemText(body);
+  if (sys.includes("## Your role: EXECUTOR")) return "executor";
+  if (sys.includes("## Your role: PLANNER")) return "planner";
+  return "unknown";
+}
+
+function messageCensus(body) {
+  const roles = {};
+  for (const message of body?.messages ?? []) {
+    const role = message?.role ?? "?";
+    roles[role] = (roles[role] ?? 0) + 1;
+  }
+  return roles;
+}
+
+/** User-role messages carrying orchestrator bookkeeping (notice/marker/review). */
+function userNoticeTexts(body) {
+  return (body?.messages ?? [])
+    .filter((message) => message?.role === "user")
+    .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+    .filter((text) => text.includes("Orchestrator:") || text.includes(MARKER_TEXT) || text.includes(REVIEW_NOTICE_TEXT));
+}
+
+function describeRequest(record) {
+  const body = record.body;
+  const raw = JSON.stringify(body);
+  const userMsgs = (body?.messages ?? [])
+    .filter((message) => message?.role === "user")
+    .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)).slice(0, 60).replace(/\s+/g, " "));
+  return (
+    `seq=${record.index} role=${requestRole(body)} marker=${raw.includes(MARKER_TEXT) ? "yes" : "no"} ` +
+    `reviewNotice=${raw.includes(REVIEW_NOTICE_TEXT) ? "yes" : "no"} ` +
+    `userNotices=${JSON.stringify(userNoticeTexts(body).map((text) => text.slice(0, 80)))} ` +
+    `roles=${JSON.stringify(messageCensus(body))} userMsgs=${JSON.stringify(userMsgs.slice(0, 6))}`
+  );
+}
+
+function compactRequest(record) {
+  return `seq=${record.index} role=${requestRole(record.body)} marker=${JSON.stringify(record.body).includes(MARKER_TEXT) ? "yes" : "no"}`;
+}
+
+function lastSettleAt(events) {
+  const settles = events.filter((event) => event.type === "agent_settled");
+  return settles[settles.length - 1]?.receivedAt ?? 0;
+}
+
+/**
+ * Ground truth after the child is gone: report every file the durable host
+ * wrote under the temp agent dir's session root, the session metadata, and
+ * whether the queued marker / probe texts were persisted anywhere.
+ */
+function dumpSessionTranscript(agentDir) {
+  const sessionsRoot = join(agentDir, "experimental", "durable-tui-sessions");
+  let files = [];
+  try {
+    files = readdirSync(sessionsRoot, { recursive: true }).filter((name) => {
+      const path = join(sessionsRoot, String(name));
+      return statSync(path).isFile();
+    });
+  } catch {
+    process.stdout.write(`MEASURED Q session store: nothing found under ${sessionsRoot}\n`);
+    return;
+  }
+  for (const file of files) {
+    const path = join(sessionsRoot, String(file));
+    let bytes;
+    try {
+      bytes = readFileSync(path);
+    } catch (error) {
+      process.stdout.write(`MEASURED Q session file ${file}: read failed ${String(error?.message ?? error).slice(0, 100)}\n`);
+      continue;
+    }
+    const text = bytes.toString("latin1");
+    const hits = [MARKER_TEXT, QUEUED_MESSAGE.slice(0, 40), FLUSH_PROBE_TEXT.slice(0, 30)]
+      .map((needle) => `${needle.slice(0, 20)}=${text.includes(needle) ? "yes" : "no"}`)
+      .join(" ");
+    process.stdout.write(`MEASURED Q session file ${file} bytes=${bytes.length} contains: ${hits}\n`);
+    if (String(file).endsWith("session.json")) {
+      try {
+        const meta = JSON.parse(bytes.toString("utf8"));
+        process.stdout.write(`MEASURED Q session meta: id=${meta?.id} cwd=${meta?.cwd} updatedAt=${meta?.updatedAt}\n`);
+      } catch {
+        // Metadata is best-effort.
+      }
+    }
+  }
+}
+
+/**
+ * C-10b scenario: hold the executor's first response behind a gate, queue a
+ * second user message through RPC while the run is in flight, release the
+ * gate, then log every request the mock sees afterwards. Design-certain
+ * behavior is hard-asserted (Q*); the A-1 / A-2 unknowns are only measured.
+ */
+async function runQueuedInputTimingScenario() {
+  section("Queued input timing (C-10b) — user message queued while the executor response is held");
+  const mock = await createMockProvider({ defaultText: "mock reply" });
+  const config = makeOrchestratorConfig(
+    { provider: "smoke", id: "planner-smoke" },
+    { provider: "smoke", id: "executor-smoke" },
+  );
+  const agentDir = makeAgentDir("durable-e2e-queued", config);
+  const modelsJson = {
+    providers: {
+      smoke: {
+        name: "Smoke Mock",
+        baseUrl: mock.baseUrl,
+        apiKey: "smoke-local-mock-key",
+        api: "openai-completions",
+        models: [
+          { id: "planner-smoke", name: "Planner Smoke", reasoning: true, input: ["text"], contextWindow: 200000, maxTokens: 8192 },
+          { id: "executor-smoke", name: "Executor Smoke", reasoning: true, input: ["text"], contextWindow: 200000, maxTokens: 8192 },
+        ],
+      },
+    },
+  };
+  writeFileSync(join(agentDir, "models.json"), `${JSON.stringify(modelsJson, null, 2)}\n`);
+  writeFileSync(join(agentDir, "seed.txt"), "seed content for the queued input scenario\n");
+
+  // Gate: the executor's first response resolves only when the queued input
+  // has already been handed to the durable host.
+  let openGate = () => {};
+  const gatePromise = new Promise((resolve) => {
+    openGate = resolve;
+  });
+  let reviewAnsweredAt = 0;
+  let executorResponses = 0;
+  let plannerResponses = 0;
+  let scriptCap = false;
+
+  mock.setScript(async (record) => {
+    if (mock.requests.length > 80) {
+      scriptCap = true;
+      return { text: "mock reply (script cap reached)" };
+    }
+    const body = record.body;
+    const raw = JSON.stringify(body);
+    if (isExecutorRequest(body)) {
+      executorResponses += 1;
+      if (executorResponses === 1) {
+        await gatePromise;
+        return {
+          text: "Reading the seed file for the queued input scenario.",
+          toolCalls: [{ name: "read", arguments: { path: join(agentDir, "seed.txt") } }],
+        };
+      }
+      return { text: "Executor: the request is acknowledged; the work is complete." };
+    }
+    plannerResponses += 1;
+    if (raw.includes(REVIEW_NOTICE_TEXT)) {
+      if (reviewAnsweredAt === 0) reviewAnsweredAt = Date.now();
+      return { text: "Review complete: the executor read seed.txt and reported the result. The task is done." };
+    }
+    if (plannerResponses === 1) {
+      return { text: "Planning the task.", toolCalls: [{ name: HANDOFF_TOOL, arguments: { plan: PLAN } }] };
+    }
+    // Any later planner request without the review notice is the first pass
+    // of a fresh run (queued-input run or flush probe): hand off a plan so
+    // every path stays a terminating orchestrator chain.
+    return { text: "Planning the follow-up run.", toolCalls: [{ name: HANDOFF_TOOL, arguments: { plan: PLAN_FOLLOWUP } }] };
+  });
+
+  const child = spawn(PI, [DURABLE_ENTRY, "-e", EXT_DIR, "--mode", "rpc"], {
+    cwd: agentDir,
+    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const rpc = createRpcSession(child);
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const exited = new Promise((done) => child.on("close", (code) => done(code)));
+  const hardStop = setTimeout(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }, 120_000);
+
+  try {
+    await rpc.request({ id: "q-models", type: "get_available_models" }, 30_000);
+    await rpc.request({ id: "q-on", type: "prompt", message: "/orchestrator on" }, 30_000);
+    await rpc.request({ id: "q-task", type: "prompt", message: TASK }, 30_000);
+
+    // Wait until the executor's first request reaches the mock (its response
+    // is now held behind the gate), then queue the second user message.
+    await rpc.waitFor(() => mock.requests.some((item) => isExecutorRequest(item.body)), 60_000, "gated executor request");
+    await sleep(500);
+    const queuedSentAt = Date.now();
+    const queuedResultPromise = rpc
+      .request({ id: "q-queued-input", type: "prompt", message: QUEUED_MESSAGE }, 90_000)
+      .then(
+        () => ({ accepted: true, detail: "rpc resolved" }),
+        (error) => ({ accepted: false, detail: String(error?.message ?? error).slice(0, 200) }),
+      );
+    // Let the durable host receive and queue the input while still gated.
+    await sleep(1_000);
+    openGate();
+
+    // Run 1 finishes: gated executor response -> executor -> review -> settle.
+    await rpc.waitFor(
+      () => reviewAnsweredAt !== 0 && lastSettleAt(rpc.events) >= reviewAnsweredAt,
+      90_000,
+      "run 1 final settle after the gated executor response",
+    );
+    const run1SettledAt = lastSettleAt(rpc.events);
+    await sleep(300);
+
+    // A-2 window: does the host start a follow-up run on its own (queued
+    // input), and does the marker reach the model? windowRequests is
+    // snapshotted BEFORE the flush probe so it only holds genuine
+    // post-settle traffic.
+    let followUpStarted = false;
+    let windowRequests = [];
+    try {
+      await rpc.waitFor(() => mock.requests.some((item) => item.at > run1SettledAt), 15_000, "follow-up request after run 1 settle");
+      followUpStarted = true;
+    } catch {
+      // No follow-up run within the window: recorded as the A-2 measurement.
+    }
+    if (followUpStarted) {
+      try {
+        await rpc.waitFor(() => {
+          const latestRequestAt = mock.requests[mock.requests.length - 1]?.at ?? 0;
+          return lastSettleAt(rpc.events) > run1SettledAt && Date.now() - latestRequestAt > 2_000;
+        }, 90_000, "follow-up run quiesce (settle plus 2s request silence)");
+        await sleep(300);
+      } catch (error) {
+        process.stdout.write(`MEASURED Q follow-up run did not quiesce within 90s: ${String(error?.message ?? error).slice(0, 160)}\n`);
+      }
+    }
+    // Snapshot now: the flush probe has not been sent yet, so everything
+    // past run1SettledAt is genuine post-settle traffic.
+    windowRequests = mock.requests.filter((item) => item.at > run1SettledAt);
+
+    // Flush probe: a deliberate idle prompt. If the host still carries the
+    // queued input (design's carriedRunInput), it must surface in the probe
+    // run's first request; if the input was dropped, the probe stays clean.
+    const probeSentAt = Date.now();
+    let probeSettled = true;
+    try {
+      await rpc.request({ id: "q-probe", type: "prompt", message: FLUSH_PROBE_TEXT }, 60_000);
+      await rpc.waitFor(() => lastSettleAt(rpc.events) >= probeSentAt, 60_000, "flush probe settle");
+    } catch (error) {
+      probeSettled = false;
+      process.stdout.write(`MEASURED Q flush probe did not settle within 60s: ${String(error?.message ?? error).slice(0, 160)}\n`);
+    }
+    await sleep(300);
+    const probeRequests = mock.requests.filter((item) => item.at >= probeSentAt);
+    process.stdout.write(`MEASURED Q flush probe requests: ${probeRequests.length} settled=${probeSettled}\n`);
+    probeRequests.slice(0, 6).forEach((item, i) => process.stdout.write(`MEASURED Q probe ${i + 1}: ${describeRequest(item)}\n`));
+
+    const queuedResult = await Promise.race([
+      queuedResultPromise,
+      sleep(5_000).then(() => ({ accepted: "unresolved", detail: "no rpc reply within 5s" })),
+    ]);
+
+    // Deliberate /orchestrator status probe; capture its full notice text.
+    const statusCallAt = Date.now();
+    const eventsBeforeStatus = rpc.events.length;
+    await rpc.request({ id: "q-status", type: "prompt", message: "/orchestrator status" }, 30_000);
+    await sleep(300);
+    const statusOutput = rpc.events
+      .slice(eventsBeforeStatus)
+      .filter((event) => event.type === "extension_ui_request" && event.method === "notify" && typeof event.message === "string")
+      .map((event) => event.message);
+
+    // ----------------------------------------------------------------
+    // Measurements
+    // ----------------------------------------------------------------
+    const inFlightWindow = mock.requests.filter((item) => item.at >= queuedSentAt && item.at <= run1SettledAt);
+    process.stdout.write(`MEASURED Q in-flight window requests (queued input -> run 1 settle): ${inFlightWindow.length}\n`);
+    inFlightWindow.slice(0, 12).forEach((item, i) => process.stdout.write(`MEASURED Q in-flight ${i + 1}: ${compactRequest(item)}\n`));
+
+    process.stdout.write(`MEASURED Q post-settle window requests (no user action): ${windowRequests.length} followUpStarted=${followUpStarted}\n`);
+    windowRequests.slice(0, 12).forEach((item, i) => process.stdout.write(`MEASURED Q follow-up ${i + 1}: ${describeRequest(item)}\n`));
+
+    if (followUpStarted && windowRequests.length > 0) {
+      const first = windowRequests[0];
+      const role = requestRole(first.body);
+      process.stdout.write(
+        `MEASURED A-1 first post-settle request: seq=${first.index} role=${role} ` +
+          `(compensation ${role === "planner" ? "completed BEFORE the first request (planner role)" : "completed AFTER the first request (old role carried over)"})\n`,
+      );
+      const firstMarker = JSON.stringify(first.body).includes(MARKER_TEXT);
+      process.stdout.write(
+        `MEASURED A-2 host started a follow-up run after settle with no new user action: yes; ` +
+          `marker in first follow-up request: ${firstMarker ? "yes" : "no"}; follow-up requests=${windowRequests.length}\n`,
+      );
+    } else {
+      process.stdout.write("MEASURED A-1 no post-settle request observed within 15s: the queued-input run never issued a model request, so the compensation-vs-first-request order is not observable via traffic\n");
+      const markerInProbe = probeRequests.some((item) => JSON.stringify(item.body).includes(MARKER_TEXT));
+      process.stdout.write(
+        `MEASURED A-2 host did NOT start a follow-up run after settle within 15s (no user action); ` +
+          `marker never entered any model request; flush probe carried the marker: ${markerInProbe ? "yes" : "no"}\n`,
+      );
+    }
+
+    const timeline = [];
+    for (const event of rpc.events) {
+      if ((event.receivedAt ?? 0) < queuedSentAt) continue;
+      const label = `${event.type === "extension_ui_request" ? `ui:${event.method}` : String(event.type ?? "?")}@+${(event.receivedAt ?? 0) - queuedSentAt}ms`;
+      if (timeline[timeline.length - 1]?.split("@")[0] !== label.split("@")[0]) timeline.push(label);
+    }
+    process.stdout.write(`MEASURED Q event timeline after queued input (label@ms relative to the queued rpc): ${timeline.slice(0, 40).join(" -> ") || "(none)"}\n`);
+    rpc.events
+      .filter(
+        (event) =>
+          (event.receivedAt ?? 0) >= queuedSentAt &&
+          ["agent_start", "agent_end", "agent_settled", "entry_appended"].includes(String(event.type)),
+      )
+      .slice(0, 24)
+      .forEach((event) =>
+        process.stdout.write(`MEASURED Q event ${event.type}@+${(event.receivedAt ?? 0) - queuedSentAt}ms: ${JSON.stringify({ ...event, type: undefined, receivedAt: undefined }).slice(0, 700)}\n`),
+      );
+    process.stdout.write(`MEASURED Q queued prompt rpc: accepted=${queuedResult.accepted} detail=${JSON.stringify(String(queuedResult.detail).slice(0, 160))}\n`);
+
+    const spontaneous = rpc.events
+      .filter(
+        (event) =>
+          event.type === "extension_ui_request" &&
+          event.method === "notify" &&
+          typeof event.message === "string" &&
+          (event.receivedAt ?? 0) >= queuedSentAt &&
+          (event.receivedAt ?? 0) < statusCallAt &&
+          event.message.includes("Orchestrator:"),
+      )
+      .map((event) => event.message.split("\n")[0]);
+    process.stdout.write(`MEASURED Q spontaneous Orchestrator notices between queued input and status probe: ${spontaneous.length}${spontaneous.length > 0 ? ` ${JSON.stringify(spontaneous.slice(-4))}` : ""}\n`);
+    process.stdout.write(`MEASURED Q /orchestrator status probes during scenario: 1 (deliberate, post-quiesce); full output: ${JSON.stringify(statusOutput.join(" | "))}\n`);
+    process.stdout.write(
+      `MEASURED Q stderr patterns: continuationLimitReached=${/continuation limit reached/i.test(stderr)} ` +
+        `extensionError=${/extension_error/i.test(stderr)} errorOrFailed=${/(error|failed)/i.test(stderr)}\n`,
+    );
+
+    // ----------------------------------------------------------------
+    // Hard assertions over the design-certain parts
+    // ----------------------------------------------------------------
+    const extensionErrors = rpc.events.filter((event) => event.type === "extension_error" || event.type === "error");
+    expect("Q1 queued input scenario runs with zero extension errors", extensionErrors.length === 0, `errors=${JSON.stringify(extensionErrors.slice(0, 2))}`);
+
+    // Design-certain: the durable host accepts busy-time input at its boundary.
+    expect("Q2 the durable host accepted the busy-time queued prompt at its boundary (rpc resolved)", queuedResult.accepted === true, `accepted=${queuedResult.accepted} detail=${JSON.stringify(String(queuedResult.detail).slice(0, 120))}`);
+
+    // A-1/A-2 territory: whether the queued input ever reaches the model is
+    // the measured unknown (design §4.3 assertion 5) — MEASURED, not asserted.
+    const markerReached = mock.requests.some(
+      (item) => item.at >= queuedSentAt && JSON.stringify(item.body).includes(MARKER_TEXT),
+    );
+    process.stdout.write(`MEASURED Q marker reached a model request (in-flight / post-settle / probe): ${markerReached ? "yes" : "no"}\n`);
+
+    expect("Q3 scripted chain terminated by itself (script cap not hit)", !scriptCap, `requests=${mock.requests.length} executor=${executorResponses} planner=${plannerResponses} scriptErrors=${mock.scriptErrors.length}`);
+  } catch (error) {
+    expect("Q0 queued input scenario harness completed", false, String(error?.message ?? error).slice(0, 300));
+  } finally {
+    clearTimeout(hardStop);
+    try {
+      child.stdin.end();
+    } catch {
+      // Already gone.
+    }
+    await Promise.race([
+      exited,
+      sleep(5_000).then(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already gone.
+        }
+        return -1;
+      }),
+    ]);
+    // Ground truth after the child is gone: what the host/extension appended.
+    dumpSessionTranscript(agentDir);
+    await mock.close();
+  }
+}
 
 // ---------------------------------------------------------------------------
 async function main() {
@@ -367,6 +762,11 @@ async function main() {
       process.stdout.write(`D0 harness error: ${runError?.stack ?? String(runError)}\n`);
     }
   }
+
+  // C-10b: run the queued input timing scenario in a fresh durable process
+  // (its own mock + temp agent dir) so the C-10a assertions above stay on the
+  // phase-1 traffic only.
+  await runQueuedInputTimingScenario();
 
   const sessionsAfter = listRealDurableSessions();
   const newSessions = sessionsAfter.filter((name) => !sessionsBefore.includes(name));

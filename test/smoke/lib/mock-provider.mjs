@@ -7,8 +7,9 @@
  * and parses standard `data: {...}` SSE chunks. This mock serves exactly that shape
  * and records every request body for the assertions in `durable-e2e.mjs`.
  *
- * Responses are scripted through a callback (`setScript`) so C-10b can append
- * additional scenarios without changing the transport layer.
+ * Responses are scripted through a callback (`setScript`, which may be async
+ * to hold a response behind an in-test gate) so C-10b can append additional
+ * scenarios without changing the transport layer.
  */
 
 import { createServer } from "node:http";
@@ -66,7 +67,7 @@ export async function createMockProvider({ defaultText = "mock plain reply" } = 
     req.on("data", (chunk) => {
       raw += chunk;
     });
-    req.on("end", () => {
+    req.on("end", async () => {
       let body = {};
       try {
         body = JSON.parse(raw);
@@ -80,7 +81,7 @@ export async function createMockProvider({ defaultText = "mock plain reply" } = 
       let scripted = { text: `${defaultText} ${index}` };
       if (script !== null) {
         try {
-          scripted = script(record, index) ?? scripted;
+          scripted = (await script(record, index)) ?? scripted;
         } catch (error) {
           scriptErrors.push(`script #${index}: ${error?.stack ?? String(error)}`);
         }
