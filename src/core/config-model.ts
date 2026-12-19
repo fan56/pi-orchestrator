@@ -167,10 +167,11 @@ export function resolveEffectiveConfig(
   const planner = mergeRoute(file.planner, override?.planner);
   const executor = mergeRoute(file.executor, override?.executor);
 
-  // askStyle: a non-empty workspace value wins; an empty string is treated as
-  // unconfigured so the global layer keeps supplying the leaf.
+  // askStyle: a non-empty workspace value wins; an empty or whitespace-only
+  // string is treated as unconfigured (same trim semantics as
+  // `styleFromAskStyle`) so the global layer keeps supplying the leaf.
   const workspaceAskStyle = override?.askStyle;
-  const workspaceAskStyleWins = workspaceAskStyle !== undefined && workspaceAskStyle !== "";
+  const workspaceAskStyleWins = workspaceAskStyle !== undefined && workspaceAskStyle.trim() !== "";
   const askStyle = workspaceAskStyleWins ? workspaceAskStyle : (file.askStyle ?? "");
   // plannerExtraTools: key presence replaces the global list, so an explicit
   // workspace `[]` clears the inherited extras.

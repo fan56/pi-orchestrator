@@ -58,6 +58,14 @@ describe("effectivePlannerExtraTools", () => {
     assert.deepEqual(effectivePlannerExtraTools([]), []);
     assert.deepEqual(effectivePlannerExtraTools(undefined), []);
   });
+
+  test("excludes orchestrator-owned names (S-1): a listed task_update stays behind the role gate", () => {
+    assert.deepEqual(
+      effectivePlannerExtraTools(["webfetch", "orchestrator_task_update", "git_inspect"]),
+      ["webfetch"],
+    );
+    assert.deepEqual(effectivePlannerExtraTools(["orchestrator_task_update"]), []);
+  });
 });
 
 describe("plannerDenialReason - extraTools context", () => {

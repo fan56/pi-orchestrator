@@ -207,8 +207,6 @@ function applyTailState(record: Record<string, unknown>, tail: string): Record<s
  * loses `orchestrator_handoff`; inactive loses every still-owned tool.
  */
 export function computeHiddenToolNames(params: ComputeHiddenToolNamesParams): Set<string> {
-  if (params.role === "planner") return new Set<string>([TASK_UPDATE_TOOL]);
-
   const pathByName = new Map<string, string | null>();
   for (const tool of params.allTools) {
     if (typeof tool?.name !== "string") continue;
@@ -216,8 +214,14 @@ export function computeHiddenToolNames(params: ComputeHiddenToolNamesParams): Se
     pathByName.set(tool.name, typeof path === "string" ? path : null);
   }
 
+  // Planner loses only `orchestrator_task_update` (the task ledger is
+  // executor-only on the wire, design §4.3); Executor only loses
+  // `orchestrator_handoff`; inactive loses every still-owned tool.
+  const candidates: readonly string[] =
+    params.role === "planner" ? [TASK_UPDATE_TOOL] : [...toNameSet(params.ownedTools)];
+
   const hidden = new Set<string>();
-  for (const name of toNameSet(params.ownedTools)) {
+  for (const name of candidates) {
     if (params.role === "executor" && name !== HAND_OFF_TOOL) continue;
     const registeredPath = pathByName.get(name);
     // P1-5: only a DIFFERENT, known extension path proves this name no longer

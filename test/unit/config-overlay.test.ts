@@ -879,6 +879,41 @@ describe("config overlay - askStyle and plannerExtraTools rows (WP-12)", () => {
     );
   });
 
+  test("a blank workspace askStyle is not a workspace override (S-6a/S-6b)", () => {
+    const config = file({
+      askStyle: "none",
+      workspaces: { [CWD]: { askStyle: "   " } },
+    });
+    const draft = buildConfigDraft(config, "workspace", CWD);
+    // The global leaf shows through in both value and provenance...
+    assert.equal(draft.values.askStyle, "none");
+    assert.equal(draft.sources.askStyle, "global");
+    // ...and the untouched draft is not dirty against its baseline.
+    assert.equal(draft.values.askStyle, draft.baseline.askStyle);
+    assert.equal(isDraftDirty(draft), false);
+
+    const empty = file({ askStyle: "none", workspaces: { [CWD]: { askStyle: "" } } });
+    const emptyDraft = buildConfigDraft(empty, "workspace", CWD);
+    assert.equal(emptyDraft.values.askStyle, "none");
+    assert.equal(emptyDraft.sources.askStyle, "global");
+  });
+
+  test("clearing a workspace askStyle emits null, never a blank override (S-6c)", () => {
+    const config = file({
+      askStyle: "none",
+      workspaces: { [CWD]: { askStyle: "categories" } },
+    });
+    const draft = buildConfigDraft(config, "workspace", CWD);
+    // The user empties the field while the global value is non-empty: the
+    // workspace leaf must be deleted (null), not rewritten as an explicit "".
+    assert.deepEqual(draftToPatch(withValues(draft, { askStyle: "" }), "workspace"), {
+      askStyle: null,
+    });
+    assert.deepEqual(draftToPatch(withValues(draft, { askStyle: "   " }), "workspace"), {
+      askStyle: null,
+    });
+  });
+
   test("both rows render in the Global scope and typed values persist", () => {
     let savedNext: OrchestratorConfigFile | undefined;
     const store: ConfigOverlayStore = {

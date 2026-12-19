@@ -440,6 +440,27 @@ test("planner hidden tool set contains orchestrator_task_update", () => {
   assert.equal(hidden.has("git_inspect"), false);
 });
 
+test("planner does not hide a same-named orchestrator_task_update owned by another extension (S-4)", () => {
+  const foreignPath = "/extensions/some-other-bundle/index.ts";
+  const hidden = computeHiddenToolNames({
+    ownedTools: ["orchestrator_task_update", "orchestrator_handoff", "git_inspect"],
+    allTools: [
+      { name: "orchestrator_task_update", sourceInfo: { path: foreignPath } },
+      { name: "orchestrator_handoff", sourceInfo: { path: EXT_PATH } },
+      { name: "git_inspect", sourceInfo: { path: EXT_PATH } },
+    ],
+    extensionSourcePath: EXT_PATH,
+    role: "planner",
+  });
+  assert.equal(
+    hidden.has("orchestrator_task_update"),
+    false,
+    "a foreign override is never hidden (ADR-0004 / P1-5)",
+  );
+  // Our own still-owned tools keep the planner set at exactly task_update.
+  assert.deepEqual([...hidden], []);
+});
+
 test("findTailAnchor: last text-bearing user message, else index 1, else -1", () => {
   assert.equal(findTailAnchor([]), -1);
   assert.equal(findTailAnchor([{ role: "system", content: "" }]), -1);

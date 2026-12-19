@@ -123,10 +123,17 @@ export function normalizePlannerExtraTools(raw: readonly unknown[] | undefined):
   return out;
 }
 
-/** Extra tool names that are not already on the built-in planner allowlist. */
+/**
+ * Extra tool names that are neither on the built-in planner allowlist nor
+ * owned by this extension: a user-listed `orchestrator_task_update` (or any
+ * other owned name) must stay behind the role gate, not be admitted as an
+ * "extra" (design §4.4).
+ */
 export function effectivePlannerExtraTools(extra: readonly string[] | undefined): string[] {
   if (extra === undefined || extra.length === 0) return [];
-  return normalizePlannerExtraTools(extra).filter((name) => !PLANNER_ALLOWED_TOOLS.has(name));
+  return normalizePlannerExtraTools(extra).filter(
+    (name) => !PLANNER_ALLOWED_TOOLS.has(name) && !ORCHESTRATOR_OWNED_TOOLS.has(name),
+  );
 }
 
 // ---------------------------------------------------------------------------

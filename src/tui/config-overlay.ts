@@ -324,6 +324,17 @@ function sourceOf(globalValue: unknown, overrideValue: unknown, defaultValue: un
   return globalValue === defaultValue ? "default" : "global";
 }
 
+/**
+ * `sourceOf` for the askStyle leaf: a workspace key whose value is empty or
+ * whitespace-only behaves as unconfigured (same trim semantics as
+ * `styleFromAskStyle` / `resolveEffectiveConfig`), so it must not be labelled
+ * as a workspace override.
+ */
+function askStyleSource(globalValue: unknown, overrideValue: unknown, defaultValue: unknown): ConfigFieldSource {
+  if (typeof overrideValue === "string" && overrideValue.trim() !== "") return "workspace";
+  return globalValue === defaultValue ? "default" : "global";
+}
+
 /** Element-wise string-list equality (reference-independent, `[]` == `[]`). */
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((item, index) => item === b[index]);
@@ -453,7 +464,7 @@ function workspaceSources(
       override?.maxReviewRounds,
       DEFAULT_VALUES.maxReviewRounds,
     ),
-    askStyle: sourceOf(file.askStyle ?? "", override?.askStyle, DEFAULT_VALUES.askStyle),
+    askStyle: askStyleSource(file.askStyle ?? "", override?.askStyle, DEFAULT_VALUES.askStyle),
     plannerExtraTools: stringListSource(file.plannerExtraTools, override?.plannerExtraTools),
     // The 0.2.0 keys are global-only: workspace scope still shows the
     // global layer's values/sources.
@@ -696,7 +707,12 @@ export function draftToPatch(draft: ConfigDraft, scope: ConfigDraftScope): Confi
     }
   }
   if (values.askStyle !== baseline.askStyle) {
-    patch.askStyle = values.askStyle === clearTarget.askStyle ? null : values.askStyle;
+    // An empty / whitespace-only value means "unconfigured": clearing the
+    // workspace field must emit `null` (revert to the inheritance target),
+    // never a redundant explicit `""` override.
+    const cleared = values.askStyle.trim() === "";
+    patch.askStyle =
+      cleared || values.askStyle === clearTarget.askStyle ? null : values.askStyle;
   }
   if (!sameStringList(values.plannerExtraTools, baseline.plannerExtraTools)) {
     patch.plannerExtraTools = sameStringList(values.plannerExtraTools, clearTarget.plannerExtraTools)

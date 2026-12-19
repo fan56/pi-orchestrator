@@ -489,6 +489,17 @@ test("resolveEffectiveConfig folds askStyle non-empty-only and plannerExtraTools
   assert.deepEqual(bare.plannerExtraTools, []);
 });
 
+test("resolveEffectiveConfig treats a whitespace-only workspace askStyle as unconfigured (R-5)", () => {
+  const file = baseConfig();
+  file.askStyle = "review-first";
+  file.workspaces["/repo/proj"] = { askStyle: "   " };
+
+  const resolved = resolveEffectiveConfig(file, "/repo/proj");
+  // The whitespace-only workspace key must not shadow the global leaf.
+  assert.equal(resolved.askStyle, "review-first");
+  assert.equal(resolved.sources.askStyle, "global");
+});
+
 test("applyScopePatch patches the WP-06 leaves on both scopes", () => {
   const file = baseConfig();
   // Global: value wins, null reverts to the built-in defaults.
