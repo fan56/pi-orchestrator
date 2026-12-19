@@ -45,6 +45,7 @@ import {
   buildConfigDraft,
   draftToPatch,
   EFFORT_CHOICES,
+  EXECUTOR_STEP_CAP_VALUE_HINT,
   isDraftDirty,
   listModelChoices,
   openConfigOverlay,
@@ -63,7 +64,7 @@ function file(patch: Partial<OrchestratorConfigFile> = {}): OrchestratorConfigFi
     workspaceScoped: true,
     planner: { provider: "anthropic", model: "claude-opus-4-6", effort: "high" },
     executor: { provider: "openai", model: "gpt-5", effort: "low" },
-    executorStepCap: 30,
+    executorStepCap: 0, // the built-in default: 0 = unlimited (WP-06c)
     toolFailThreshold: 2,
     maxReviewRounds: 10,
     workspaces: {},
@@ -113,6 +114,12 @@ describe("buildConfigDraft - field provenance", () => {
     assert.equal(draft.sources.executorStepCap, "default");
     assert.equal(draft.sources.toolFailThreshold, "default");
     assert.equal(draft.sources.maxReviewRounds, "default");
+  });
+
+  test("the Executor Step Cap row documents the built-in default 0 = unlimited", () => {
+    const draft = buildConfigDraft(file(), "global", CWD);
+    assert.equal(draft.values.executorStepCap, 0);
+    assert.equal(EXECUTOR_STEP_CAP_VALUE_HINT, "0-500, 0 = unlimited");
   });
 
   test("workspace scope marks overridden leaves as workspace and inherited ones as global/default", () => {
@@ -227,7 +234,7 @@ describe("validateDraft - error paths", () => {
 
   test("all three numeric limits enforce their integer bounds", () => {
     const cases: readonly [keyof DraftValues, number, number][] = [
-      ["executorStepCap", 5, 500],
+      ["executorStepCap", 0, 500],
       ["toolFailThreshold", 1, 20],
       ["maxReviewRounds", 1, 20],
     ];
@@ -274,7 +281,7 @@ describe("draftToPatch - minimal diff", () => {
 
   test("global scope emits null to restore a built-in default", () => {
     const config = file({ executorStepCap: 45 });
-    const draft = withNumber(buildConfigDraft(config, "global", CWD), "executorStepCap", 30);
+    const draft = withNumber(buildConfigDraft(config, "global", CWD), "executorStepCap", 0);
     assert.deepEqual(draftToPatch(draft, "global"), { executorStepCap: null });
   });
 

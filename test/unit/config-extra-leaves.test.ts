@@ -250,28 +250,33 @@ test("workspace patches write the new leaves under the normalized key", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 5. executorStepCap is untouched in this package (locked pre-WP-06c state)
+// 5. executorStepCap default changed by WP-06c: 0 = unlimited (after C-06)
 // ---------------------------------------------------------------------------
 
-test("executorStepCap boundaries and default are unchanged", () => {
-  assert.deepEqual(EXECUTOR_STEP_CAP, { min: 5, max: 500, default: 30 });
-  assert.equal(DEFAULT_ORCHESTRATOR_CONFIG.executorStepCap, 30);
+test("executorStepCap boundaries and default match the WP-06c state", () => {
+  assert.deepEqual(EXECUTOR_STEP_CAP, { min: 0, max: 500, default: 0 });
+  assert.equal(DEFAULT_ORCHESTRATOR_CONFIG.executorStepCap, 0);
 });
 
-test("executorStepCap: 0 is still rejected and falls back to 30", () => {
+test("executorStepCap: 0 is legal (unlimited) and below 0 falls back to the default", () => {
   const zero = withField(legacyFile(), "executorStepCap", 0);
-  assert.equal(parseOrchestratorConfigFile(zero), null);
-  const normalized = normalizeOrchestratorConfigFile(zero);
-  assert.equal(normalized.executorStepCap, EXECUTOR_STEP_CAP.default);
-  assert.equal(normalized.executorStepCap, 30);
+  const parsedZero = parseOrchestratorConfigFile(zero);
+  assert.ok(parsedZero);
+  assert.equal(parsedZero.executorStepCap, 0);
 
-  const workspaceZero = parseOrchestratorConfigFile(
-    withField(legacyFile(), "workspaces", { "/repo": { executorStepCap: 0 } }),
+  const below = withField(legacyFile(), "executorStepCap", -1);
+  assert.equal(parseOrchestratorConfigFile(below), null);
+  const normalized = normalizeOrchestratorConfigFile(below);
+  assert.equal(normalized.executorStepCap, EXECUTOR_STEP_CAP.default);
+  assert.equal(normalized.executorStepCap, 0);
+
+  const workspaceBelow = parseOrchestratorConfigFile(
+    withField(legacyFile(), "workspaces", { "/repo": { executorStepCap: -1 } }),
   );
-  assert.equal(workspaceZero, null);
+  assert.equal(workspaceBelow, null);
 
   const effective = resolveEffectiveConfig(normalizeOrchestratorConfigFile(zero), "/repo/proj");
   const validation = validateEffectiveConfig(effective);
   assert.equal(validation.valid, true);
-  assert.equal(effective.executorStepCap, 30);
+  assert.equal(effective.executorStepCap, 0);
 });

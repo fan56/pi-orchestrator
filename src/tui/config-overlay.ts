@@ -871,6 +871,9 @@ const DECISION_ENUM_ROWS: Readonly<Record<number, { readonly key: "decisionBacke
   [ROW_REVIEW_MODE]: { key: "decisionReviewMode", choices: REVIEW_MODE_CHOICES },
 };
 
+/** Value column of the "Executor Step Cap" row: legal range plus the unlimited hint. */
+export const EXECUTOR_STEP_CAP_VALUE_HINT = `${EXECUTOR_STEP_CAP.min}-${EXECUTOR_STEP_CAP.max}, 0 = unlimited`;
+
 const NUMERIC_BOUNDS: Readonly<Record<number, { readonly min: number; readonly max: number; readonly step: number }>> = {
   3: { min: EXECUTOR_STEP_CAP.min, max: EXECUTOR_STEP_CAP.max, step: 1 },
   4: { min: TOOL_FAIL_THRESHOLD.min, max: TOOL_FAIL_THRESHOLD.max, step: 1 },
@@ -1719,7 +1722,7 @@ function createConfigComponent(
         case 0: return scopeLabel(draft.scope, draft.workspaceKey);
         case 1: return formatRoute(values.planner);
         case 2: return formatRoute(values.executor);
-        case 3: return `${values.executorStepCap}  (${EXECUTOR_STEP_CAP.min}-${EXECUTOR_STEP_CAP.max})`;
+        case 3: return `${values.executorStepCap}  (${EXECUTOR_STEP_CAP_VALUE_HINT})`;
         case 4: return `${values.toolFailThreshold}  (${TOOL_FAIL_THRESHOLD.min}-${TOOL_FAIL_THRESHOLD.max})`;
         case 5: return `${values.maxReviewRounds}  (${MAX_REVIEW_ROUNDS.min}-${MAX_REVIEW_ROUNDS.max})`;
         case 6: return values.enabled ? "On" : "Off";

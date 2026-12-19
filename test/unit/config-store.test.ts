@@ -47,7 +47,7 @@ test("ConfigStore warns when strict-valid plannerExtraTools carries invalid name
   assert.deepEqual(loaded.config.plannerExtraTools, source.plannerExtraTools);
   assert.deepEqual(loaded.config.planner, source.planner);
   assert.deepEqual(loaded.config.executor, source.executor);
-  assert.equal(loaded.config.executorStepCap, 30);
+  assert.equal(loaded.config.executorStepCap, DEFAULT_ORCHESTRATOR_CONFIG.executorStepCap);
   assert.equal(loaded.config.enabled, true);
   // Strict-valid file: no corrupt backup, no degradation sentence.
   assert.equal(readdirSync(dir).filter((name) => name.includes(".corrupt-")).length, 0);
@@ -97,7 +97,7 @@ test("degradation warning names illegal askStyle and plannerExtraTools leaves", 
   const loaded = store.load();
   assert.equal(loaded.config.askStyle, "");
   assert.deepEqual(loaded.config.plannerExtraTools, []);
-  assert.equal(loaded.config.executorStepCap, 30);
+  assert.equal(loaded.config.executorStepCap, DEFAULT_ORCHESTRATOR_CONFIG.executorStepCap);
   assert.ok(loaded.warning);
   assert.match(String(loaded.warning), /: askStyle, plannerExtraTools\./);
   assert.match(String(loaded.warning), /other valid settings were kept/i);

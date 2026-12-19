@@ -24,6 +24,7 @@ import {
 import {
   DEFAULT_ORCHESTRATOR_CONFIG,
   DEFAULT_ROUTE_CONFIG,
+  normalizeOrchestratorConfigFile,
 } from "../../src/core/schema.ts";
 import type { RouteConfig, WorkspaceOverride } from "../../src/core/types.ts";
 import { ConfigStore } from "../../src/infra/config-store.ts";
@@ -198,7 +199,7 @@ test("validateEffectiveConfig requires both routes and rejects virtual self-recu
 
 test("validateEffectiveConfig checks all three numeric boundaries", () => {
   const file = baseConfig();
-  file.executorStepCap = 4;
+  file.executorStepCap = -1;
   file.toolFailThreshold = 21;
   file.maxReviewRounds = 0;
   const result = validateEffectiveConfig(resolveEffectiveConfig(file, ""));
@@ -208,6 +209,15 @@ test("validateEffectiveConfig checks all three numeric boundaries", () => {
     "toolFailThreshold",
     "maxReviewRounds",
   ]);
+});
+
+test("executorStepCap defaults to 0 (unlimited) when absent", () => {
+  const file = baseConfig();
+  delete (file as Partial<MutableConfig>).executorStepCap;
+  const effective = resolveEffectiveConfig(normalizeOrchestratorConfigFile(file), "");
+  assert.equal(effective.executorStepCap, DEFAULT_ORCHESTRATOR_CONFIG.executorStepCap);
+  assert.equal(effective.executorStepCap, 0);
+  assert.equal(validateEffectiveConfig(effective).valid, true);
 });
 
 test("validateEffectiveConfig allows a disabled, fully unconfigured config", () => {
