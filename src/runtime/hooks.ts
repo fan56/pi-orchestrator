@@ -868,14 +868,75 @@ export function registerOrchestratorHooks(
     return undefined;
   });
 
+  // -- run-start compensation (design §3.1 rules 3-4, C-05b) -----------------
+
+  /**
+   * Idempotent "make sure this run started" path for runs that never saw
+   * `before_agent_start` — durable busy-time queued inputs, settle
+   * continuations and restart resumes all fire `agent_start` only. Runs
+   * started the normal way return right after the `chainActive` claim, so
+   * stable output stays byte-for-byte identical. Synchronous by design: no
+   * await, and no entry I/O except the shared user-turn transition.
+   */
+  function ensureRunStarted(ctx: ExtensionContext, options: { carried?: boolean } = {}): void {
+    const allowCarried = options.carried !== false;
+    runtime.chainActive = true;
+    if (runtime.runStarted) return;
+    runtime.runStarted = true;
+    reconcile(ctx);
+    runtime.isRunning = true;
+    // Rule 6: this segment is the orchestration's own continuation, so a
+    // busy-time marker left over from the steer the previous segment already
+    // digested is dropped — never written as a `user` entry.
+    if (runtime.ownContinuationPending) {
+      runtime.pendingRunInput = null;
+      runtime.ownContinuationPending = false;
+      return;
+    }
+    const input =
+      runtime.pendingRunInput !== null
+        ? runtime.pendingRunInput
+        : allowCarried
+          ? runtime.carriedRunInput
+          : null;
+    if (input === null) return;
+    // Rule 7: pendingOff landing, activation and the model guard stay OUT of
+    // the compensation path (they need await or risky ordering). Without the
+    // transition no entry is written and the marker keeps its slot.
+    if (runtime.pendingOff || runtime.getState().role === null) return;
+    applyUserTurnTransition(ctx, input.text);
+    if (runtime.pendingRunInput === input) {
+      runtime.pendingRunInput = null;
+    } else {
+      runtime.carriedRunInput = null;
+    }
+  }
+
+  pi.on("agent_start", (_event, ctx) => {
+    // Rule 4: unconditional chain claim + compensation. `registerOrchestratorHooks`
+    // runs BEFORE the composition root's spinner-only `agent_start` listener
+    // (index.ts step 8), so the run flags are settled before the dock reads
+    // them.
+    ensureRunStarted(ctx);
+  });
+
   // -- busy-time input observation (design §3.1 rule 2) ----------------------
 
   pi.on("input", (event, ctx) => {
     // Pure observation (F5): this listener never rewrites input — no
     // `transform` / `handled` result, that right belongs to WP-14.
-    // Extension-issued input, idle input (no chain) and input while an off is
-    // pending (I-R7) are not run inputs.
-    if (event.source === "extension" || !runtime.chainActive || runtime.pendingOff) {
+    // Extension-issued input is never a run input. Idle input (no chain)
+    // invalidates a carried input instead (§2): the user started fresh, so a
+    // settle-era leftover must not surface in some later run. Input while an
+    // off is pending (I-R7) is not a run input either.
+    if (event.source === "extension") {
+      return undefined;
+    }
+    if (!runtime.chainActive) {
+      runtime.carriedRunInput = null;
+      return undefined;
+    }
+    if (runtime.pendingOff) {
       return undefined;
     }
     runtime.pendingRunInput = { text: event.text, source: event.source, at: Date.now() };
@@ -886,6 +947,14 @@ export function registerOrchestratorHooks(
   // -- per-request context --------------------------------------------------
 
   pi.on("context_with_system", (event, ctx): ContextEventResult => {
+    // C-05b rule 4: request-first compensation (A-1). Chain membership is
+    // required (`chainActive`): an out-of-chain auxiliary request must never
+    // write a `user` entry from a stale marker, and after a settle the chain
+    // is closed, so a carried input is consumed at `agent_start` /
+    // `turn_start` only — `carried` stays off here.
+    if (!runtime.runStarted && runtime.chainActive) {
+      ensureRunStarted(ctx, { carried: false });
+    }
     reconcile(ctx);
     const state = runtime.getState();
     const hiddenTools = computeHiddenToolNames({
@@ -941,6 +1010,10 @@ export function registerOrchestratorHooks(
   // -- per-step events ------------------------------------------------------
 
   pi.on("turn_start", (_event, ctx) => {
+    // C-05b rule 4: compensate BEFORE the stepRole lock, so a queued-input
+    // run's first step is locked with the freshly written `user` entry's
+    // planner role, not the stale one from the previous segment.
+    ensureRunStarted(ctx);
     reconcile(ctx);
     // P0-3: lock the role for this whole step. Same-message handoffs must not
     // retroactively promote a Planner `[handoff, write]` batch to Executor.
@@ -1177,126 +1250,136 @@ export function registerOrchestratorHooks(
   });
 
   pi.on("agent_before_settle", (event, ctx) => {
-    reconcile(ctx);
-    if (event.outcome !== "completed") return undefined;
-    const state = runtime.getState();
-    if (
-      state.role === null ||
-      runtime.pendingOff ||
-      ctx.hasPendingMessages() ||
-      !callbacks.isVirtualModel(ctx.model)
-    ) {
+    try {
+      reconcile(ctx);
+      if (event.outcome !== "completed") return undefined;
+      const state = runtime.getState();
+      if (
+        state.role === null ||
+        runtime.pendingOff ||
+        ctx.hasPendingMessages() ||
+        !callbacks.isVirtualModel(ctx.model)
+      ) {
+        return undefined;
+      }
+      const config = runtime.getEffectiveConfig(ctx.cwd);
+
+      if (state.role === "executor") {
+        // P0-3: `reviewRound` is incremented ONLY by `orchestrator_handoff` when
+        // Planner sends the work back. A normal Executor -> Review transition
+        // keeps the current round.
+        const reviewRound = state.reviewRound;
+        // Decision layer: pre-screen the executor's report fire-and-forget; the
+        // hint lands in runtime.decisionReviewHint for the planner's review
+        // prompt (rendered on the next step).
+        prefetchReviewHint(state.lastStepText, state.plan);
+        runtime.stageBoundaryTransition({
+          role: "planner",
+          reason: "review",
+          plan: state.plan,
+          notes: null,
+          reviewRound,
+        });
+        // Rule 6: the chain continues by the orchestration's own request. The
+        // next segment's compensation must therefore drop any busy-time marker
+        // the steer already digested (no `user` entry); the budget it spends
+        // is counted here and spent by C-07.
+        runtime.ownContinuationPending = true;
+        runtime.chainContinues += 1;
+        return {
+          entries: [
+            {
+              type: "custom",
+              customType: ENTRY_ROLE,
+              data: roleData(
+                "planner",
+                "review",
+                {
+                  plan: state.plan,
+                  notes: null,
+                  reviewRound,
+                  prev: "executor",
+                  selection: selectRoute(config.planner),
+                  phase: state.phase,
+                  phaseSteps: state.executorSteps,
+                }
+              ),
+            },
+            hiddenNotice(NOTICES.review, { v: 1, kind: "review", reviewRound }),
+          ],
+          continue: true,
+        };
+      }
+
+      if (state.plan !== null && state.reason !== "done") {
+        // Design §2: the chain reached done — a final-review flag ends here.
+        runtime.finalReview = false;
+        const durationMs =
+          state.turnStartedAt === null || state.turnStartedAt <= 0
+            ? undefined
+            : Math.max(0, Date.now() - state.turnStartedAt);
+        runtime.stageBoundaryTransition({
+          role: "planner",
+          reason: "done",
+          plan: state.plan,
+          notes: state.notes,
+          reviewRound: state.reviewRound,
+        });
+        return {
+          entries: [
+            {
+              type: "custom",
+              customType: ENTRY_ROLE,
+              data: roleData(
+                "planner",
+                "done",
+                {
+                  plan: state.plan,
+                  notes: state.notes,
+                  reviewRound: state.reviewRound,
+                  prev: "planner",
+                  selection: selectRoute(config.planner),
+                  phase: state.activity,
+                  phaseSteps: state.turnSteps,
+                  aborted: false,
+                  ...(durationMs !== undefined ? { durationMs } : {}),
+                  summary: capText(state.lastStepText, SUMMARY_MAX_CHARS),
+                }
+              ),
+            },
+          ],
+          continue: false,
+        };
+      }
+
+      if (state.plan === null && state.activeCard !== null && state.activeCard.kind === "phase") {
+        const seal: PhaseSealEntryData = {
+          v: 1,
+          openEntryId: state.activeCard.entryId,
+          card: buildClosedCardSnapshot(state.activeCard.card),
+          phase: state.phase,
+          closedAt: Date.now(),
+        };
+        runtime.stageBoundaryTransition({
+          role: "planner",
+          reason: state.reason,
+          plan: null,
+          notes: null,
+        });
+        return {
+          entries: [{ type: "custom", customType: ENTRY_PHASE_SEAL, data: seal }],
+          continue: false,
+        };
+      }
+
       return undefined;
+    } finally {
+      // Rule 5 (A-3 fallback): this segment's start processing is over, so
+      // the next segment — continued by the host WITHOUT
+      // `before_agent_start` — must be compensated even when no per-segment
+      // `agent_end` fires (stable pi). Cleared after the outcome ran.
+      runtime.runStarted = false;
     }
-    const config = runtime.getEffectiveConfig(ctx.cwd);
-
-    if (state.role === "executor") {
-      // P0-3: `reviewRound` is incremented ONLY by `orchestrator_handoff` when
-      // Planner sends the work back. A normal Executor -> Review transition
-      // keeps the current round.
-      const reviewRound = state.reviewRound;
-      // Decision layer: pre-screen the executor's report fire-and-forget; the
-      // hint lands in runtime.decisionReviewHint for the planner's review
-      // prompt (rendered on the next step).
-      prefetchReviewHint(state.lastStepText, state.plan);
-      runtime.stageBoundaryTransition({
-        role: "planner",
-        reason: "review",
-        plan: state.plan,
-        notes: null,
-        reviewRound,
-      });
-      return {
-        entries: [
-          {
-            type: "custom",
-            customType: ENTRY_ROLE,
-            data: roleData(
-              "planner",
-              "review",
-              {
-                plan: state.plan,
-                notes: null,
-                reviewRound,
-                prev: "executor",
-                selection: selectRoute(config.planner),
-                phase: state.phase,
-                phaseSteps: state.executorSteps,
-              }
-            ),
-          },
-          hiddenNotice(NOTICES.review, { v: 1, kind: "review", reviewRound }),
-        ],
-        // TODO(C-05b): set `runtime.ownContinuationPending = true` when this
-        // `continue: true` is returned (design §3.1 rule 6), and bump
-        // `chainContinues`; the next segment's compensation must then drop
-        // steer leftovers instead of writing a user entry.
-        continue: true,
-      };
-    }
-
-    if (state.plan !== null && state.reason !== "done") {
-      // Design §2: the chain reached done — a final-review flag ends here.
-      runtime.finalReview = false;
-      const durationMs =
-        state.turnStartedAt === null || state.turnStartedAt <= 0
-          ? undefined
-          : Math.max(0, Date.now() - state.turnStartedAt);
-      runtime.stageBoundaryTransition({
-        role: "planner",
-        reason: "done",
-        plan: state.plan,
-        notes: state.notes,
-        reviewRound: state.reviewRound,
-      });
-      return {
-        entries: [
-          {
-            type: "custom",
-            customType: ENTRY_ROLE,
-            data: roleData(
-              "planner",
-              "done",
-              {
-                plan: state.plan,
-                notes: state.notes,
-                reviewRound: state.reviewRound,
-                prev: "planner",
-                selection: selectRoute(config.planner),
-                phase: state.activity,
-                phaseSteps: state.turnSteps,
-                aborted: false,
-                ...(durationMs !== undefined ? { durationMs } : {}),
-                summary: capText(state.lastStepText, SUMMARY_MAX_CHARS),
-              }
-            ),
-          },
-        ],
-        continue: false,
-      };
-    }
-
-    if (state.plan === null && state.activeCard !== null && state.activeCard.kind === "phase") {
-      const seal: PhaseSealEntryData = {
-        v: 1,
-        openEntryId: state.activeCard.entryId,
-        card: buildClosedCardSnapshot(state.activeCard.card),
-        phase: state.phase,
-        closedAt: Date.now(),
-      };
-      runtime.stageBoundaryTransition({
-        role: "planner",
-        reason: state.reason,
-        plan: null,
-        notes: null,
-      });
-      return {
-        entries: [{ type: "custom", customType: ENTRY_PHASE_SEAL, data: seal }],
-        continue: false,
-      };
-    }
-
-    return undefined;
   });
 
   pi.on("agent_settled", async (event, ctx) => {

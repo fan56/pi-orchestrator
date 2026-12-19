@@ -167,6 +167,13 @@ export interface MockHarnessOptions {
    * first `context_with_system`; `request-first` (A-1) inverts the order.
    */
   readonly runOrder?: MockRunOrder;
+  /**
+   * Whether `agent_end` fires at the end of every run segment (A-3, stable
+   * pi, default `true`). `false` simulates a host with no per-segment
+   * `agent_end`: `dispatchAgentEnd()` is a no-op, so the next segment's
+   * `agent_start` compensation must still start the run (C-05b I-R11).
+   */
+  readonly agentEndPerSegment?: boolean;
 }
 
 export const DEFAULT_PLANNER_MODEL: MockModel = {
@@ -276,6 +283,12 @@ export class MockPiHarness {
   runOrder: MockRunOrder;
 
   /**
+   * A-3: `true` (stable default) fires `agent_end` per run segment;
+   * `false` suppresses it so only the settle boundary ends a segment.
+   */
+  agentEndPerSegment: boolean;
+
+  /**
    * Decision-layer observation: when set, `ctx.modelRegistry` exposes
    * `findOfType`/`classify` through these mocks so a test can count classify
    * calls without a network.
@@ -332,6 +345,7 @@ export class MockPiHarness {
     this.cwd = options.cwd ?? process.cwd();
     this.extensionSourcePath = options.extensionSourcePath ?? "/test/pi-orchestrator/index.ts";
     this.runOrder = options.runOrder ?? "start-first";
+    this.agentEndPerSegment = options.agentEndPerSegment ?? true;
 
     if (options.configPath !== undefined) {
       this.configPath = options.configPath;
@@ -830,6 +844,9 @@ export class MockPiHarness {
 
   /** Safety net when `_prepareRun()` throws after `before_agent_start`. */
   async dispatchAgentEnd(): Promise<void> {
+    // A-3 false (agentEndPerSegment=false): no per-segment agent_end, the
+    // host stays busy until the settle boundary — idle untouched.
+    if (!this.agentEndPerSegment) return;
     this.idle = true;
     await this.emit("agent_end", {});
   }
