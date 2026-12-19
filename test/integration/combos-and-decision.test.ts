@@ -30,6 +30,7 @@ import { ENTRY_ROLE } from "../../src/core/types.ts";
 import type { OrchestratorConfigFile } from "../../src/core/types.ts";
 import { createOrchestratorExtension } from "../../index.ts";
 import { staticOrchestratorPrompt } from "../../src/core/prompts.ts";
+import { decisionStyleQuestion } from "../../src/core/decision-style.ts";
 import { rolePromptOf as staticSectionOf, tailStateOf } from "./tail-state-helpers.ts";
 import {
   createMockPiHarness,
@@ -381,5 +382,163 @@ describe("decision layer on = hint delivery (B8)", () => {
     const newTurnPrompt = await rolePromptOf(harness);
     assert.equal(newTurnPrompt.includes("Decision layer reviewed the executor's report"), false,
       "an old review hint must never leak into a later user turn");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// WP-15: composition root wiring — the decision-style first ask rides
+// `orchestrator_handoff`'s `beforeFirstHandoff` hook, `orchestrator_task_update`
+// registers at load time, and `/orchestrator status` gains the
+// `Decision style:` / `Planner extra tools:` lines (sync-v2 §4.8 / WP-15).
+// ---------------------------------------------------------------------------
+
+/** Drive one planner first pass up to the point where a handoff may execute. */
+async function plannerFirstPass(harness: MockPiHarness): Promise<void> {
+  await harness.dispatchSessionStart();
+  await harness.runCommand("orchestrator", "on");
+  await harness.dispatchBeforeAgentStart("user", "fix the bug");
+  await harness.dispatchAgentStart();
+  await harness.dispatchTurnStart();
+}
+
+/** Execute `orchestrator_handoff` through the composition-root registration. */
+async function executeHandoff(
+  harness: MockPiHarness,
+): Promise<{ isError?: boolean; details?: { error?: string; reviewRound?: number } }> {
+  const tool = harness.getRegisteredTool("orchestrator_handoff");
+  assert.ok(tool, "the handoff tool must be registered");
+  const execute = tool.definition.execute as (
+    toolCallId: string,
+    params: unknown,
+    signal: unknown,
+    onUpdate: unknown,
+    ctx: unknown,
+  ) => Promise<{ isError?: boolean; details?: { error?: string; reviewRound?: number } }>;
+  return await execute(
+    "handoff-wp15",
+    { plan: "# Plan\n## Goal\nx\n## Steps\n1. do\n## Acceptance criteria\n- ok\n## Proof\nnone" },
+    undefined,
+    undefined,
+    harness.getToolContext(),
+  );
+}
+
+describe("composition root wiring (WP-15)", () => {
+  test("loading index.ts registers the handoff and task update tools without throwing", () => {
+    const harness = harnessWithConfig({});
+    assert.ok(
+      harness.getRegisteredTool("orchestrator_handoff"),
+      "orchestrator_handoff must be registered",
+    );
+    assert.ok(
+      harness.getRegisteredTool("orchestrator_task_update"),
+      "orchestrator_task_update must be registered by the composition root",
+    );
+  });
+
+  test("unconfigured askStyle: the first handoff asks once and the answer persists to the global config file", async () => {
+    const harness = harnessWithConfig({});
+    await plannerFirstPass(harness);
+
+    // The ask overlay resolves with the user's multi-select answer.
+    harness.uiCustomResultQueue.push({
+      cancelled: false,
+      answers: [
+        {
+          id: "1",
+          question: decisionStyleQuestion().question,
+          selected: ["Technical decisions"],
+          custom: "",
+        },
+      ],
+    });
+
+    const result = await executeHandoff(harness);
+    assert.notEqual(result.isError, true, "the handoff must proceed after the answer");
+
+    const file = JSON.parse(harness.readConfigForTest()) as { askStyle?: string };
+    assert.equal(file.askStyle, "Technical decisions", "the answer must land in the global config file");
+  });
+
+  test("configured askStyle: no first ask pops and the handoff proceeds", async () => {
+    const harness = harnessWithConfig({ askStyle: "none" });
+    await plannerFirstPass(harness);
+
+    // The result queue stays EMPTY: if the ask popped, ui.custom would resolve
+    // undefined, the select degradation would return cancelled, and the hook
+    // would abort the handoff — success here therefore proves no ask happened.
+    const result = await executeHandoff(harness);
+    assert.notEqual(result.isError, true, "a configured askStyle must skip the ask");
+
+    const file = JSON.parse(harness.readConfigForTest()) as { askStyle?: string };
+    assert.equal(file.askStyle, "none", "the configured value must stay untouched");
+  });
+
+  test("a cancelled first ask aborts the handoff and writes no config", async () => {
+    const harness = harnessWithConfig({});
+    await plannerFirstPass(harness);
+
+    harness.uiCustomResultQueue.push({ cancelled: true, answers: [] });
+
+    const result = await executeHandoff(harness);
+    assert.equal(result.isError, true, "a cancelled ask must abort the handoff");
+    assert.equal(result.details?.error, "aborted by beforeFirstHandoff");
+
+    const file = JSON.parse(harness.readConfigForTest()) as { askStyle?: string };
+    assert.equal(file.askStyle ?? "", "", "a cancelled ask must not persist askStyle");
+  });
+
+  test("status: no configured style reads as not set (asks once), extras read as none", async () => {
+    const harness = harnessWithConfig({});
+    await harness.dispatchSessionStart();
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) => n.message.includes("Decision style: not set (asks once)")),
+      "an unconfigured style must read as `not set (asks once)`",
+    );
+    assert.ok(
+      harness.notifications.some((n) => n.message.includes("Planner extra tools: none")),
+      "empty planner extra tools must read as `none`",
+    );
+  });
+
+  test("status: configured categories and planner extra tools are shown", async () => {
+    const harness = harnessWithConfig({
+      askStyle: "Technical decisions、Scope changes",
+      plannerExtraTools: ["ctx7", "read"],
+    });
+    await harness.dispatchSessionStart();
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) =>
+        n.message.includes("Decision style: Technical decisions, Scope changes"),
+      ),
+      "a configured category list must render as its categories",
+    );
+    assert.ok(
+      harness.notifications.some((n) => n.message.includes("Planner extra tools: ctx7, read")),
+      "the effective planner extra tools must be listed",
+    );
+  });
+
+  test("status: a configured askStyle of 'none' reads as none", async () => {
+    const harness = harnessWithConfig({ askStyle: "none" });
+    await harness.dispatchSessionStart();
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) => n.message.includes("Decision style: none")),
+      "the configured `none` must pass through as-is",
+    );
+  });
+
+  test("status runs without throwing in non-TUI (rpc) mode", async () => {
+    const harness = harnessWithConfig({});
+    await harness.dispatchSessionStart();
+    harness.setMode("rpc");
+    await harness.runCommand("orchestrator", "status");
+    assert.ok(
+      harness.notifications.some((n) => n.message.includes("Decision style: not set (asks once)")),
+      "status must render the decision-style line without a TUI",
+    );
   });
 });

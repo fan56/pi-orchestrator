@@ -22,6 +22,7 @@ import type { RouteConfig, RoleEntryData } from "../core/types.ts";
 import { ENTRY_ROLE } from "../core/types.ts";
 import { validateEffectiveConfig, VIRTUAL_MODEL_ID, VIRTUAL_PROVIDER } from "../core/config-model.ts";
 import type { DecisionStats } from "../core/decision/caller.ts";
+import { styleFromAskStyle } from "../core/decision-style.ts";
 import type { SessionRuntime } from "./session-runtime.ts";
 import { isDurableHost, reviewContinuationBudget } from "./continuation-budget.ts";
 import {
@@ -132,6 +133,25 @@ function decisionStatusLine(stats: DecisionStats | undefined): string {
   return `decision: ${stats.calls} calls (${ok} ok, ${stats.failures} failed, ${stats.skipped} skipped) · classify ${sites.classify} / review ${sites.review} / goal ${sites.goal}`;
 }
 
+/**
+ * WP-15 status value for `Decision style:`. The session's first-ask result
+ * (`runtime.decisionStyle`, sync-v2 §4.8) wins over the configured `askStyle`;
+ * the ask already happened, so an unanswered degrade and an explicit empty
+ * selection both read as `none` for the rest of the session. Without either,
+ * the next first handoff asks once.
+ */
+function decisionStyleStatusValue(runtime: SessionRuntime, askStyle: string): string {
+  const session = runtime.decisionStyle;
+  if (session !== null) {
+    return session.answered && session.categories.length > 0
+      ? session.categories.join(", ")
+      : "none";
+  }
+  const configured = styleFromAskStyle(askStyle);
+  if (configured === undefined) return "not set (asks once)";
+  return configured.categories.length > 0 ? configured.categories.join(", ") : "none";
+}
+
 function statusText(pi: ExtensionAPI, runtime: SessionRuntime, ctx: ExtensionContext, stats?: DecisionStats): string {
   const state = runtime.getState();
   const config = runtime.getEffectiveConfig(ctx.cwd);
@@ -183,6 +203,15 @@ function statusText(pi: ExtensionAPI, runtime: SessionRuntime, ctx: ExtensionCon
   if (continuationBudget !== Number.POSITIVE_INFINITY) {
     lines.push(`Continuations: ${runtime.chainContinues}/${continuationBudget}`);
   }
+  // WP-15: decision-style gate and the effective planner extra tools. The
+  // C-11 host-dependent tail above is untouched; these two lines append after
+  // it and read only plain runtime/config fields, so non-TUI modes are safe.
+  lines.push(`Decision style: ${decisionStyleStatusValue(runtime, config.askStyle)}`);
+  lines.push(
+    config.plannerExtraTools.length > 0
+      ? `Planner extra tools: ${config.plannerExtraTools.join(", ")}`
+      : "Planner extra tools: none",
+  );
   return lines.join("\n");
 }
 
