@@ -183,6 +183,7 @@ function requestRole(body) {
   const sys = systemText(body);
   if (sys.includes("## Your role: EXECUTOR")) return "executor";
   if (sys.includes("## Your role: PLANNER")) return "planner";
+  if (sys.includes("coding assistant running inside pi")) return "host-default";
   return "unknown";
 }
 
@@ -231,7 +232,7 @@ function lastSettleAt(events) {
  * wrote under the temp agent dir's session root, the session metadata, and
  * whether the queued marker / probe texts were persisted anywhere.
  */
-function dumpSessionTranscript(agentDir) {
+function dumpSessionTranscript(agentDir, tag = "Q") {
   const sessionsRoot = join(agentDir, "experimental", "durable-tui-sessions");
   let files = [];
   try {
@@ -240,7 +241,7 @@ function dumpSessionTranscript(agentDir) {
       return statSync(path).isFile();
     });
   } catch {
-    process.stdout.write(`MEASURED Q session store: nothing found under ${sessionsRoot}\n`);
+    process.stdout.write(`MEASURED ${tag} session store: nothing found under ${sessionsRoot}\n`);
     return;
   }
   for (const file of files) {
@@ -249,18 +250,18 @@ function dumpSessionTranscript(agentDir) {
     try {
       bytes = readFileSync(path);
     } catch (error) {
-      process.stdout.write(`MEASURED Q session file ${file}: read failed ${String(error?.message ?? error).slice(0, 100)}\n`);
+      process.stdout.write(`MEASURED ${tag} session file ${file}: read failed ${String(error?.message ?? error).slice(0, 100)}\n`);
       continue;
     }
     const text = bytes.toString("latin1");
     const hits = [MARKER_TEXT, QUEUED_MESSAGE.slice(0, 40), FLUSH_PROBE_TEXT.slice(0, 30)]
       .map((needle) => `${needle.slice(0, 20)}=${text.includes(needle) ? "yes" : "no"}`)
       .join(" ");
-    process.stdout.write(`MEASURED Q session file ${file} bytes=${bytes.length} contains: ${hits}\n`);
+    process.stdout.write(`MEASURED ${tag} session file ${file} bytes=${bytes.length} contains: ${hits}\n`);
     if (String(file).endsWith("session.json")) {
       try {
         const meta = JSON.parse(bytes.toString("utf8"));
-        process.stdout.write(`MEASURED Q session meta: id=${meta?.id} cwd=${meta?.cwd} updatedAt=${meta?.updatedAt}\n`);
+        process.stdout.write(`MEASURED ${tag} session meta: id=${meta?.id} cwd=${meta?.cwd} updatedAt=${meta?.updatedAt}\n`);
       } catch {
         // Metadata is best-effort.
       }
@@ -273,15 +274,23 @@ function dumpSessionTranscript(agentDir) {
  * second user message through RPC while the run is in flight, release the
  * gate, then log every request the mock sees afterwards. Design-certain
  * behavior is hard-asserted (Q*); the A-1 / A-2 unknowns are only measured.
+ * The attribution variant (withExtension: false) runs the identical timing
+ * without the orchestrator extension (no -e, plus the host's --no-extensions)
+ * and a plain-text stub, to attribute queued-input handling to host vs
+ * extension.
  */
-async function runQueuedInputTimingScenario() {
-  section("Queued input timing (C-10b) — user message queued while the executor response is held");
+async function runQueuedInputTimingScenario({ label, withExtension }) {
+  section(`Queued input timing (${label}) — user message queued while the executor response is held`);
+  const tag = withExtension ? "Q" : "N";
   const mock = await createMockProvider({ defaultText: "mock reply" });
   const config = makeOrchestratorConfig(
     { provider: "smoke", id: "planner-smoke" },
     { provider: "smoke", id: "executor-smoke" },
   );
-  const agentDir = makeAgentDir("durable-e2e-queued", config);
+  const agentDir = makeAgentDir(
+    withExtension ? "durable-e2e-queued" : "durable-e2e-queued-noext",
+    withExtension ? config : undefined,
+  );
   const modelsJson = {
     providers: {
       smoke: {
@@ -305,15 +314,26 @@ async function runQueuedInputTimingScenario() {
   const gatePromise = new Promise((resolve) => {
     openGate = resolve;
   });
-  let reviewAnsweredAt = 0;
+  let firstRunResponseAt = 0;
   let executorResponses = 0;
   let plannerResponses = 0;
+  let plainRequests = 0;
   let scriptCap = false;
 
   mock.setScript(async (record) => {
     if (mock.requests.length > 80) {
       scriptCap = true;
       return { text: "mock reply (script cap reached)" };
+    }
+    if (!withExtension) {
+      // Attribution variant: no orchestrator roles exist; every response is
+      // plain text and the very first request is held behind the gate.
+      plainRequests += 1;
+      if (plainRequests === 1) {
+        await gatePromise;
+        firstRunResponseAt = Date.now();
+      }
+      return { text: "Plain mock reply for the no-extension queued input scenario." };
     }
     const body = record.body;
     const raw = JSON.stringify(body);
@@ -330,7 +350,7 @@ async function runQueuedInputTimingScenario() {
     }
     plannerResponses += 1;
     if (raw.includes(REVIEW_NOTICE_TEXT)) {
-      if (reviewAnsweredAt === 0) reviewAnsweredAt = Date.now();
+      if (firstRunResponseAt === 0) firstRunResponseAt = Date.now();
       return { text: "Review complete: the executor read seed.txt and reported the result. The task is done." };
     }
     if (plannerResponses === 1) {
@@ -342,7 +362,12 @@ async function runQueuedInputTimingScenario() {
     return { text: "Planning the follow-up run.", toolCalls: [{ name: HANDOFF_TOOL, arguments: { plan: PLAN_FOLLOWUP } }] };
   });
 
-  const child = spawn(PI, [DURABLE_ENTRY, "-e", EXT_DIR, "--mode", "rpc"], {
+  const spawnArgs = withExtension
+    ? [DURABLE_ENTRY, "-e", EXT_DIR, "--mode", "rpc"]
+    : // Without the orchestrator the host has no default-model selection, so
+      // pin the route explicitly (same mock models as the orchestrator run).
+      [DURABLE_ENTRY, "--no-extensions", "--mode", "rpc", "--provider", "smoke", "--model", "planner-smoke"];
+  const child = spawn(PI, spawnArgs, {
     cwd: agentDir,
     env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
     stdio: ["pipe", "pipe", "pipe"],
@@ -364,12 +389,28 @@ async function runQueuedInputTimingScenario() {
 
   try {
     await rpc.request({ id: "q-models", type: "get_available_models" }, 30_000);
-    await rpc.request({ id: "q-on", type: "prompt", message: "/orchestrator on" }, 30_000);
+    if (withExtension) {
+      await rpc.request({ id: "q-on", type: "prompt", message: "/orchestrator on" }, 30_000);
+    }
+    if (!withExtension) {
+      // Guard the attribution premise: no orchestrator may be active.
+      const orchestratorActive =
+        rpc.events.some((event) => JSON.stringify(event).includes("orchestrator:")) ||
+        rpc.events.some(
+          (event) => event.type === "extension_ui_request" && String(event.message ?? "").includes("Orchestrator:"),
+        );
+      expect(`${tag}0 attribution premise: no orchestrator extension is loaded`, !orchestratorActive, `orchestratorEvents=${orchestratorActive}`);
+    }
     await rpc.request({ id: "q-task", type: "prompt", message: TASK }, 30_000);
 
-    // Wait until the executor's first request reaches the mock (its response
-    // is now held behind the gate), then queue the second user message.
-    await rpc.waitFor(() => mock.requests.some((item) => isExecutorRequest(item.body)), 60_000, "gated executor request");
+    // Wait until the gated first request reaches the mock (its response is
+    // now held behind the gate), then queue the second user message. Without
+    // the orchestrator there are no role prompts, so any request qualifies.
+    await rpc.waitFor(
+      () => (withExtension ? mock.requests.some((item) => isExecutorRequest(item.body)) : mock.requests.length >= 1),
+      60_000,
+      "gated first request",
+    );
     await sleep(500);
     const queuedSentAt = Date.now();
     const queuedResultPromise = rpc
@@ -382,11 +423,11 @@ async function runQueuedInputTimingScenario() {
     await sleep(1_000);
     openGate();
 
-    // Run 1 finishes: gated executor response -> executor -> review -> settle.
+    // Run 1 finishes: gated response -> (orchestrator chain) -> settle.
     await rpc.waitFor(
-      () => reviewAnsweredAt !== 0 && lastSettleAt(rpc.events) >= reviewAnsweredAt,
+      () => firstRunResponseAt !== 0 && lastSettleAt(rpc.events) >= firstRunResponseAt,
       90_000,
-      "run 1 final settle after the gated executor response",
+      "run 1 final settle after the gated response",
     );
     const run1SettledAt = lastSettleAt(rpc.events);
     await sleep(300);
@@ -411,7 +452,7 @@ async function runQueuedInputTimingScenario() {
         }, 90_000, "follow-up run quiesce (settle plus 2s request silence)");
         await sleep(300);
       } catch (error) {
-        process.stdout.write(`MEASURED Q follow-up run did not quiesce within 90s: ${String(error?.message ?? error).slice(0, 160)}\n`);
+        process.stdout.write(`MEASURED ${tag} follow-up run did not quiesce within 90s: ${String(error?.message ?? error).slice(0, 160)}\n`);
       }
     }
     // Snapshot now: the flush probe has not been sent yet, so everything
@@ -428,12 +469,12 @@ async function runQueuedInputTimingScenario() {
       await rpc.waitFor(() => lastSettleAt(rpc.events) >= probeSentAt, 60_000, "flush probe settle");
     } catch (error) {
       probeSettled = false;
-      process.stdout.write(`MEASURED Q flush probe did not settle within 60s: ${String(error?.message ?? error).slice(0, 160)}\n`);
+      process.stdout.write(`MEASURED ${tag} flush probe did not settle within 60s: ${String(error?.message ?? error).slice(0, 160)}\n`);
     }
     await sleep(300);
     const probeRequests = mock.requests.filter((item) => item.at >= probeSentAt);
-    process.stdout.write(`MEASURED Q flush probe requests: ${probeRequests.length} settled=${probeSettled}\n`);
-    probeRequests.slice(0, 6).forEach((item, i) => process.stdout.write(`MEASURED Q probe ${i + 1}: ${describeRequest(item)}\n`));
+    process.stdout.write(`MEASURED ${tag} flush probe requests: ${probeRequests.length} settled=${probeSettled}\n`);
+    probeRequests.slice(0, 6).forEach((item, i) => process.stdout.write(`MEASURED ${tag} probe ${i + 1}: ${describeRequest(item)}\n`));
 
     const queuedResult = await Promise.race([
       queuedResultPromise,
@@ -442,23 +483,26 @@ async function runQueuedInputTimingScenario() {
 
     // Deliberate /orchestrator status probe; capture its full notice text.
     const statusCallAt = Date.now();
-    const eventsBeforeStatus = rpc.events.length;
-    await rpc.request({ id: "q-status", type: "prompt", message: "/orchestrator status" }, 30_000);
-    await sleep(300);
-    const statusOutput = rpc.events
-      .slice(eventsBeforeStatus)
-      .filter((event) => event.type === "extension_ui_request" && event.method === "notify" && typeof event.message === "string")
-      .map((event) => event.message);
+    let statusOutput = [];
+    if (withExtension) {
+      const eventsBeforeStatus = rpc.events.length;
+      await rpc.request({ id: "q-status", type: "prompt", message: "/orchestrator status" }, 30_000);
+      await sleep(300);
+      statusOutput = rpc.events
+        .slice(eventsBeforeStatus)
+        .filter((event) => event.type === "extension_ui_request" && event.method === "notify" && typeof event.message === "string")
+        .map((event) => event.message);
+    }
 
     // ----------------------------------------------------------------
     // Measurements
     // ----------------------------------------------------------------
     const inFlightWindow = mock.requests.filter((item) => item.at >= queuedSentAt && item.at <= run1SettledAt);
-    process.stdout.write(`MEASURED Q in-flight window requests (queued input -> run 1 settle): ${inFlightWindow.length}\n`);
-    inFlightWindow.slice(0, 12).forEach((item, i) => process.stdout.write(`MEASURED Q in-flight ${i + 1}: ${compactRequest(item)}\n`));
+    process.stdout.write(`MEASURED ${tag} in-flight window requests (queued input -> run 1 settle): ${inFlightWindow.length}\n`);
+    inFlightWindow.slice(0, 12).forEach((item, i) => process.stdout.write(`MEASURED ${tag} in-flight ${i + 1}: ${compactRequest(item)}\n`));
 
-    process.stdout.write(`MEASURED Q post-settle window requests (no user action): ${windowRequests.length} followUpStarted=${followUpStarted}\n`);
-    windowRequests.slice(0, 12).forEach((item, i) => process.stdout.write(`MEASURED Q follow-up ${i + 1}: ${describeRequest(item)}\n`));
+    process.stdout.write(`MEASURED ${tag} post-settle window requests (no user action): ${windowRequests.length} followUpStarted=${followUpStarted}\n`);
+    windowRequests.slice(0, 12).forEach((item, i) => process.stdout.write(`MEASURED ${tag} follow-up ${i + 1}: ${describeRequest(item)}\n`));
 
     if (followUpStarted && windowRequests.length > 0) {
       const first = windowRequests[0];
@@ -484,10 +528,10 @@ async function runQueuedInputTimingScenario() {
     const timeline = [];
     for (const event of rpc.events) {
       if ((event.receivedAt ?? 0) < queuedSentAt) continue;
-      const label = `${event.type === "extension_ui_request" ? `ui:${event.method}` : String(event.type ?? "?")}@+${(event.receivedAt ?? 0) - queuedSentAt}ms`;
-      if (timeline[timeline.length - 1]?.split("@")[0] !== label.split("@")[0]) timeline.push(label);
+      const eventLabel = `${event.type === "extension_ui_request" ? `ui:${event.method}` : String(event.type ?? "?")}@+${(event.receivedAt ?? 0) - queuedSentAt}ms`;
+      if (timeline[timeline.length - 1]?.split("@")[0] !== eventLabel.split("@")[0]) timeline.push(eventLabel);
     }
-    process.stdout.write(`MEASURED Q event timeline after queued input (label@ms relative to the queued rpc): ${timeline.slice(0, 40).join(" -> ") || "(none)"}\n`);
+    process.stdout.write(`MEASURED ${tag} event timeline after queued input (label@ms relative to the queued rpc): ${timeline.slice(0, 40).join(" -> ") || "(none)"}\n`);
     rpc.events
       .filter(
         (event) =>
@@ -496,9 +540,9 @@ async function runQueuedInputTimingScenario() {
       )
       .slice(0, 24)
       .forEach((event) =>
-        process.stdout.write(`MEASURED Q event ${event.type}@+${(event.receivedAt ?? 0) - queuedSentAt}ms: ${JSON.stringify({ ...event, type: undefined, receivedAt: undefined }).slice(0, 700)}\n`),
+        process.stdout.write(`MEASURED ${tag} event ${event.type}@+${(event.receivedAt ?? 0) - queuedSentAt}ms: ${JSON.stringify({ ...event, type: undefined, receivedAt: undefined }).slice(0, 700)}\n`),
       );
-    process.stdout.write(`MEASURED Q queued prompt rpc: accepted=${queuedResult.accepted} detail=${JSON.stringify(String(queuedResult.detail).slice(0, 160))}\n`);
+    process.stdout.write(`MEASURED ${tag} queued prompt rpc: accepted=${queuedResult.accepted} detail=${JSON.stringify(String(queuedResult.detail).slice(0, 160))}\n`);
 
     const spontaneous = rpc.events
       .filter(
@@ -511,10 +555,12 @@ async function runQueuedInputTimingScenario() {
           event.message.includes("Orchestrator:"),
       )
       .map((event) => event.message.split("\n")[0]);
-    process.stdout.write(`MEASURED Q spontaneous Orchestrator notices between queued input and status probe: ${spontaneous.length}${spontaneous.length > 0 ? ` ${JSON.stringify(spontaneous.slice(-4))}` : ""}\n`);
-    process.stdout.write(`MEASURED Q /orchestrator status probes during scenario: 1 (deliberate, post-quiesce); full output: ${JSON.stringify(statusOutput.join(" | "))}\n`);
+    if (withExtension) {
+      process.stdout.write(`MEASURED ${tag} spontaneous Orchestrator notices between queued input and status probe: ${spontaneous.length}${spontaneous.length > 0 ? ` ${JSON.stringify(spontaneous.slice(-4))}` : ""}\n`);
+      process.stdout.write(`MEASURED ${tag} /orchestrator status probes during scenario: 1 (deliberate, post-quiesce); full output: ${JSON.stringify(statusOutput.join(" | "))}\n`);
+    }
     process.stdout.write(
-      `MEASURED Q stderr patterns: continuationLimitReached=${/continuation limit reached/i.test(stderr)} ` +
+      `MEASURED ${tag} stderr patterns: continuationLimitReached=${/continuation limit reached/i.test(stderr)} ` +
         `extensionError=${/extension_error/i.test(stderr)} errorOrFailed=${/(error|failed)/i.test(stderr)}\n`,
     );
 
@@ -522,21 +568,21 @@ async function runQueuedInputTimingScenario() {
     // Hard assertions over the design-certain parts
     // ----------------------------------------------------------------
     const extensionErrors = rpc.events.filter((event) => event.type === "extension_error" || event.type === "error");
-    expect("Q1 queued input scenario runs with zero extension errors", extensionErrors.length === 0, `errors=${JSON.stringify(extensionErrors.slice(0, 2))}`);
+    expect(`${tag}1 queued input scenario runs with zero extension errors`, extensionErrors.length === 0, `errors=${JSON.stringify(extensionErrors.slice(0, 2))}`);
 
     // Design-certain: the durable host accepts busy-time input at its boundary.
-    expect("Q2 the durable host accepted the busy-time queued prompt at its boundary (rpc resolved)", queuedResult.accepted === true, `accepted=${queuedResult.accepted} detail=${JSON.stringify(String(queuedResult.detail).slice(0, 120))}`);
+    expect(`${tag}2 the durable host accepted the busy-time queued prompt at its boundary (rpc resolved)`, queuedResult.accepted === true, `accepted=${queuedResult.accepted} detail=${JSON.stringify(String(queuedResult.detail).slice(0, 120))}`);
 
     // A-1/A-2 territory: whether the queued input ever reaches the model is
     // the measured unknown (design §4.3 assertion 5) — MEASURED, not asserted.
     const markerReached = mock.requests.some(
       (item) => item.at >= queuedSentAt && JSON.stringify(item.body).includes(MARKER_TEXT),
     );
-    process.stdout.write(`MEASURED Q marker reached a model request (in-flight / post-settle / probe): ${markerReached ? "yes" : "no"}\n`);
+    process.stdout.write(`MEASURED ${tag} marker reached a model request (in-flight / post-settle / probe): ${markerReached ? "yes" : "no"}\n`);
 
-    expect("Q3 scripted chain terminated by itself (script cap not hit)", !scriptCap, `requests=${mock.requests.length} executor=${executorResponses} planner=${plannerResponses} scriptErrors=${mock.scriptErrors.length}`);
+    expect(`${tag}3 scripted chain terminated by itself (script cap not hit)`, !scriptCap, `requests=${mock.requests.length} executor=${executorResponses} planner=${plannerResponses} plain=${plainRequests} scriptErrors=${mock.scriptErrors.length}`);
   } catch (error) {
-    expect("Q0 queued input scenario harness completed", false, String(error?.message ?? error).slice(0, 300));
+    expect(`${tag}0 queued input scenario harness completed`, false, String(error?.message ?? error).slice(0, 300));
   } finally {
     clearTimeout(hardStop);
     try {
@@ -556,7 +602,7 @@ async function runQueuedInputTimingScenario() {
       }),
     ]);
     // Ground truth after the child is gone: what the host/extension appended.
-    dumpSessionTranscript(agentDir);
+    dumpSessionTranscript(agentDir, tag);
     await mock.close();
   }
 }
@@ -765,8 +811,10 @@ async function main() {
 
   // C-10b: run the queued input timing scenario in a fresh durable process
   // (its own mock + temp agent dir) so the C-10a assertions above stay on the
-  // phase-1 traffic only.
-  await runQueuedInputTimingScenario();
+  // phase-1 traffic only. The attribution variant reruns the identical
+  // timing WITHOUT the orchestrator extension (plain-text stub, --no-extensions).
+  await runQueuedInputTimingScenario({ label: "C-10b with orchestrator", withExtension: true });
+  await runQueuedInputTimingScenario({ label: "C-10b no orchestrator (host-only attribution)", withExtension: false });
 
   const sessionsAfter = listRealDurableSessions();
   const newSessions = sessionsAfter.filter((name) => !sessionsBefore.includes(name));
