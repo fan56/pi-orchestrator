@@ -779,6 +779,10 @@ export function registerOrchestratorHooks(
     runtime.pendingOff = false;
     runtime.pendingActivate = false;
     runtime.resetRunTracking();
+    // R-3: `lateInputDuringFinalReview` lives in this closure, outside
+    // `resetRunTracking()` — a `/tree` during the final review must not carry
+    // a stale flag into the next chain's done boundary.
+    lateInputDuringFinalReview = false;
     resetProjection();
     runtime.rehydrateFromBranch(ctx.sessionManager.getBranch());
     syncHiddenThinking(ctx);
@@ -797,6 +801,7 @@ export function registerOrchestratorHooks(
     runtime.isRunning = false;
     runtime.stepRole = null;
     runtime.resetRunTracking();
+    lateInputDuringFinalReview = false;
     // P1-10: remove the terminal widget so a reload does not stack dock lines.
     if (ctx.mode === "tui") ctx.ui.setWidget("orchestrator:dock", undefined);
     runtime.setHiddenThinkingActive(ctx.ui, false);
@@ -1720,6 +1725,13 @@ export function registerOrchestratorHooks(
       runtime.undeliveredRunInputs = [];
       runtime.chainContinues = 0;
       runtime.queuedInputsInChain = 0;
+      // R-3: no `agent_settled` follows a prepare failure, so the run-level
+      // flags it would clear must be reset here too — a stale `userTurnInRun`
+      // or `finalReview` would leak into the next run's Stop recovery and
+      // budget decisions.
+      runtime.userTurnInRun = false;
+      runtime.finalReview = false;
+      lateInputDuringFinalReview = false;
     }
     runtime.segmentAnnounced = false;
     runtime.stepRole = null;
