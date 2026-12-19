@@ -587,6 +587,62 @@ export function registerOrchestratorHooks(
       .catch(() => {});
   }
 
+  // -- user turn transition (design §3.1 rule 1) ------------------------------
+  // Shared by the `before_agent_start` start path and the run-start
+  // compensation path (C-05b). Extracted verbatim: stable output is
+  // byte-for-byte identical to the previously inlined block.
+
+  /**
+   * Seal the open phase card (unless it is an empty activate shell) and write
+   * the `user` role entry that opens the next planner turn.
+   */
+  function applyUserTurnTransition(ctx: ExtensionContext, prompt: string): void {
+    // Design §2: a user turn ran since the last settle (WP-14a Stop recovery
+    // reads this). The final-review flag also ends here: a new user turn
+    // reopens handoff.
+    runtime.userTurnInRun = true;
+    runtime.finalReview = false;
+    // Decision layer: classify + goal-check the incoming turn. Fire-and-
+    // forget — the loop's timing never depends on the decision model.
+    classifyUserTurn(prompt);
+    // An interrupted Executor is encoded through `prev: "executor"` on the
+    // new entry; prompts.ts `isInterrupted()` reads exactly that invariant.
+    const state = runtime.getState();
+    if (state.plan === null && state.activeCard !== null && state.activeCard.kind === "phase" && !state.activeCard.closed) {
+      // P2-7: `/orchestrator on` + first user message would otherwise seal
+      // a brand-new, completely empty `activate` card before opening the
+      // real `user` card. Skip the seal for that empty shell.
+      const openCard = state.activeCard;
+      const emptyActivateCard =
+        openCard.reason === "activate" &&
+        openCard.card.replies.length === 0 &&
+        openCard.card.latestTool === null &&
+        openCard.card.asks.length === 0;
+      if (!emptyActivateCard) {
+        appendSeal(ctx, {
+          v: 1,
+          openEntryId: openCard.entryId,
+          card: buildClosedCardSnapshot(openCard.card),
+          phase: state.phase,
+          closedAt: Date.now(),
+        });
+      }
+    }
+    const config = runtime.getEffectiveConfig(ctx.cwd);
+    appendRole(
+      ctx,
+      roleData("planner", "user", {
+        plan: null,
+        notes: null,
+        reviewRound: 0,
+        prev: state.role,
+        selection: selectRoute(config.planner),
+        phase: state.phase,
+        phaseSteps: state.turnSteps,
+      }),
+    );
+  }
+
   // -- session lifecycle ----------------------------------------------------
 
   pi.on("session_start", async (_event, ctx) => {
@@ -598,6 +654,7 @@ export function registerOrchestratorHooks(
     runtime.internalModelSwitch = false;
     runtime.previousModel = null;
     runtime.isRunning = false;
+    runtime.resetRunTracking();
     resetProjection();
 
     await callbacks.probeOptionalTools(ctx);
@@ -622,6 +679,7 @@ export function registerOrchestratorHooks(
     runtime.stepRole = null;
     runtime.pendingOff = false;
     runtime.pendingActivate = false;
+    runtime.resetRunTracking();
     resetProjection();
     runtime.rehydrateFromBranch(ctx.sessionManager.getBranch());
     syncHiddenThinking(ctx);
@@ -639,6 +697,7 @@ export function registerOrchestratorHooks(
     runtime.cleanupTimers();
     runtime.isRunning = false;
     runtime.stepRole = null;
+    runtime.resetRunTracking();
     // P1-10: remove the terminal widget so a reload does not stack dock lines.
     if (ctx.mode === "tui") ctx.ui.setWidget("orchestrator:dock", undefined);
     runtime.setHiddenThinkingActive(ctx.ui, false);
@@ -712,12 +771,20 @@ export function registerOrchestratorHooks(
 
   pi.on("before_agent_start", async (event, ctx) => {
     reconcile(ctx);
+    // Design §3.1 rule 1: the normal start path claims the run chain. Any
+    // pending busy-time input is consumed here — this run's prompt IS that
+    // input, and the `user` entry below is written by the shared transition.
+    runtime.chainActive = true;
+    runtime.runStarted = true;
+    runtime.pendingRunInput = null;
+    runtime.carriedRunInput = null;
     runtime.isRunning = true;
     const warning = runtime.consumeConfigWarning();
     if (warning !== null) ctx.ui.notify(warning, "warning");
 
     if (runtime.pendingOff) {
       runtime.pendingOff = false;
+      runtime.finalReview = false;
       const state = runtime.getState();
       if (state.role !== null) {
         appendRole(
@@ -794,47 +861,25 @@ export function registerOrchestratorHooks(
     }
 
     if (state.role !== null && !justActivated && event.messageType === "user") {
-      // Decision layer: classify + goal-check the incoming turn. Fire-and-
-      // forget — the loop's timing never depends on the decision model.
-      classifyUserTurn(event.prompt);
-      // An interrupted Executor is encoded through `prev: "executor"` on the
-      // new entry; prompts.ts `isInterrupted()` reads exactly that invariant.
-      if (state.plan === null && state.activeCard !== null && state.activeCard.kind === "phase" && !state.activeCard.closed) {
-        // P2-7: `/orchestrator on` + first user message would otherwise seal
-        // a brand-new, completely empty `activate` card before opening the
-        // real `user` card. Skip the seal for that empty shell.
-        const openCard = state.activeCard;
-        const emptyActivateCard =
-          openCard.reason === "activate" &&
-          openCard.card.replies.length === 0 &&
-          openCard.card.latestTool === null &&
-          openCard.card.asks.length === 0;
-        if (!emptyActivateCard) {
-          appendSeal(ctx, {
-            v: 1,
-            openEntryId: openCard.entryId,
-            card: buildClosedCardSnapshot(openCard.card),
-            phase: state.phase,
-            closedAt: Date.now(),
-          });
-        }
-      }
-      const config = runtime.getEffectiveConfig(ctx.cwd);
-      appendRole(
-        ctx,
-        roleData("planner", "user", {
-          plan: null,
-          notes: null,
-          reviewRound: 0,
-          prev: state.role,
-          selection: selectRoute(config.planner),
-          phase: state.phase,
-          phaseSteps: state.turnSteps,
-        }),
-      );
+      applyUserTurnTransition(ctx, event.prompt);
     }
 
     runtime.requestRender();
+    return undefined;
+  });
+
+  // -- busy-time input observation (design §3.1 rule 2) ----------------------
+
+  pi.on("input", (event, ctx) => {
+    // Pure observation (F5): this listener never rewrites input — no
+    // `transform` / `handled` result, that right belongs to WP-14.
+    // Extension-issued input, idle input (no chain) and input while an off is
+    // pending (I-R7) are not run inputs.
+    if (event.source === "extension" || !runtime.chainActive || runtime.pendingOff) {
+      return undefined;
+    }
+    runtime.pendingRunInput = { text: event.text, source: event.source, at: Date.now() };
+    runtime.queuedInputsInChain += 1;
     return undefined;
   });
 
@@ -1074,6 +1119,7 @@ export function registerOrchestratorHooks(
     // (no `continue: true` is returned).
     if (runtime.pendingOff) {
       runtime.pendingOff = false;
+      runtime.finalReview = false;
       const offData = roleData(null, "off", {
         plan: null,
         notes: null,
@@ -1181,11 +1227,17 @@ export function registerOrchestratorHooks(
           },
           hiddenNotice(NOTICES.review, { v: 1, kind: "review", reviewRound }),
         ],
+        // TODO(C-05b): set `runtime.ownContinuationPending = true` when this
+        // `continue: true` is returned (design §3.1 rule 6), and bump
+        // `chainContinues`; the next segment's compensation must then drop
+        // steer leftovers instead of writing a user entry.
         continue: true,
       };
     }
 
     if (state.plan !== null && state.reason !== "done") {
+      // Design §2: the chain reached done — a final-review flag ends here.
+      runtime.finalReview = false;
       const durationMs =
         state.turnStartedAt === null || state.turnStartedAt <= 0
           ? undefined
@@ -1250,6 +1302,20 @@ export function registerOrchestratorHooks(
   pi.on("agent_settled", async (event, ctx) => {
     reconcile(ctx);
     runtime.isRunning = false;
+    // Design §2 / §3.1 rule 6: the chain ends here. A pending busy-time input
+    // MOVES to `carriedRunInput` (the host may still turn it into a new run
+    // without `before_agent_start`) — it is never silently dropped (R4). This
+    // handler must not call resetRunTracking(): that would wipe the carried
+    // input along with the flags.
+    runtime.chainActive = false;
+    runtime.runStarted = false;
+    runtime.ownContinuationPending = false;
+    runtime.userTurnInRun = false;
+    runtime.finalReview = false;
+    runtime.chainContinues = 0;
+    runtime.queuedInputsInChain = 0;
+    runtime.carriedRunInput = runtime.pendingRunInput;
+    runtime.pendingRunInput = null;
     runtime.cleanupTimers();
     // P1-8: an aborted run must not leave a stale stream preview on the card.
     runtime.clearStreamPreview();
@@ -1258,6 +1324,7 @@ export function registerOrchestratorHooks(
     // P0-4 absolute fallback: abort/error may skip turn_end entirely.
     if (runtime.pendingOff) {
       runtime.pendingOff = false;
+      runtime.finalReview = false;
       const state = runtime.getState();
       if (state.role !== null) {
         appendRole(
@@ -1317,6 +1384,7 @@ export function registerOrchestratorHooks(
   // the safety net that stops the running flag, spinner timer and preview.
   pi.on("agent_end", () => {
     runtime.isRunning = false;
+    runtime.runStarted = false;
     runtime.stepRole = null;
     runtime.cleanupTimers();
     runtime.clearStreamPreview();

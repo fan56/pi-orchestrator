@@ -142,6 +142,17 @@ function matchesStaged(entry: unknown, staged: BoundaryTransitionDraft): boolean
 // Runtime
 // ---------------------------------------------------------------------------
 
+/**
+ * One busy-time user input observed inside an active run chain (design §2).
+ * `at` is the observation timestamp; `source` mirrors the host's `InputSource`
+ * (declared locally so this module stays free of host type imports).
+ */
+export interface RunInputRecord {
+  readonly text: string;
+  readonly source: "interactive" | "rpc" | "extension";
+  readonly at: number;
+}
+
 export class SessionRuntime {
   // Lifecycle flags (P0-1 / P0-3 / P0-2 / P1-5 / P2-5).
   hydrated = false;
@@ -176,6 +187,36 @@ export class SessionRuntime {
   ownedTools: Set<string> = new Set<string>();
   extensionSourcePath: string | null;
   isRunning = false;
+  // -- Run-chain tracking (dual-host, design §2) -----------------------------
+  // Instance-level only: never persisted, so a restart starts with a clean
+  // slate (the host's own continuation counters are process-local too).
+  /** A run chain is in progress: first `before_agent_start`/`agent_start` until `agent_settled`. */
+  chainActive = false;
+  /** This run segment already ran its full start handling (start path or compensation). */
+  runStarted = false;
+  /**
+   * Busy-time user input inside the chain that no `before_agent_start` has
+   * consumed yet (F5). Single slot, latest wins. NOT cleared by
+   * `agent_settled` (R4): it moves to `carriedRunInput` instead.
+   */
+  pendingRunInput: RunInputRecord | null = null;
+  /** Queued input the host may still hold after a settle without continuation. */
+  carriedRunInput: RunInputRecord | null = null;
+  /**
+   * The orchestrator itself requested the last settle continuation, so the
+   * next segment is not a queued-input run. Set by the settle handler (C-05b).
+   */
+  ownContinuationPending = false;
+  /** A user-turn transition ran since the last settle (read by WP-14a Stop recovery). */
+  userTurnInRun = false;
+  /** Continuations the orchestrator returned within this chain (F1 / F11). */
+  chainContinues = 0;
+  /** Busy-time user inputs observed within this chain (each may cost one host continuation). */
+  queuedInputsInChain = 0;
+  /** The current review is the final one; handoff is closed (F1 / F11). */
+  finalReview = false;
+  /** Observation: the host called the tool-renderer resolver at least once (F8). */
+  toolRendererEngaged = false;
   /** Instance-level cache key for component width caches (bumped on change). */
   cardRevision = 0;
 
@@ -195,6 +236,26 @@ export class SessionRuntime {
   constructor(options: SessionRuntimeOptions = {}) {
     this.configStore = options.configStore ?? new ConfigStore();
     this.extensionSourcePath = options.extensionSourcePath ?? null;
+  }
+
+  /**
+   * Unified clear for all run-chain tracking fields (design §2). Called from
+   * the session lifecycle events (`session_start` / `session_tree` /
+   * `session_shutdown`): a new session tree must not inherit chain state from
+   * the old one. `agent_settled` deliberately does NOT go through here — it
+   * must keep `carriedRunInput` and only clear the rest field by field.
+   */
+  resetRunTracking(): void {
+    this.chainActive = false;
+    this.runStarted = false;
+    this.pendingRunInput = null;
+    this.carriedRunInput = null;
+    this.ownContinuationPending = false;
+    this.userTurnInRun = false;
+    this.chainContinues = 0;
+    this.queuedInputsInChain = 0;
+    this.finalReview = false;
+    this.toolRendererEngaged = false;
   }
 
   // -------------------------------------------------------------------------
