@@ -27,11 +27,13 @@ jobs:
       matrix:
         include:
           - node-version: 22
-            pi-host-version: "1.7.0"
+            pi-host-version: "1.8.0"
           - node-version: 24
-            pi-host-version: "1.7.0"
+            pi-host-version: "1.8.0"
           - node-version: 22
-            pi-host-version: "1.5.2"
+            pi-host-version: "1.10.0"
+          - node-version: 24
+            pi-host-version: "1.10.0"
     steps:
       - uses: actions/checkout@v4
 
@@ -119,3 +121,49 @@ jobs:
           npm run typecheck
           npm test
           npm run smoke
+
+  durable-host:
+    # Non-blocking for a one-week soak period after merge; then flip
+    # continue-on-error to false to make this job blocking (design C-09 / 4.3).
+    name: Durable host @0.16.0 (Node 24, non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # pi-durable-tui@0.16.0 requires engines.node >= 24, so this job runs on
+    # Node 24 only. Typecheck / unit / integration still target upstream host
+    # 1.10.0; the durable RPC smoke targets the pi-durable-tui host.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install upstream host externally
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pi-host" --no-audit --no-fund \
+            "@earendil-works/pi-coding-agent@1.10.0"
+          echo "PI_CODING_AGENT_PKG_DIR=$RUNNER_TEMP/pi-host/node_modules/@earendil-works/pi-coding-agent" >> "$GITHUB_ENV"
+
+      - name: Install pi-durable-tui externally
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pdt" --no-audit --no-fund \
+            "@aiwayds/pi-durable-tui@0.16.0"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit & integration tests
+        run: npm test
+
+      - name: Durable RPC smoke (pi-durable-tui host)
+        run: |
+          PI_SMOKE_HOST_BIN="$RUNNER_TEMP/pdt/node_modules/@aiwayds/pi-durable-tui" \
+            PI_OFFLINE=1 npm run smoke
+
+      - name: Durable e2e smoke
+        run: PI_OFFLINE=1 npm run smoke:durable
