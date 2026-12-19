@@ -37,6 +37,7 @@
 
 import type {
   AgentBeforeSettleEventResult,
+  AgentToolResult,
   ContextEventResult,
   ExtensionAPI,
   ExtensionContext,
@@ -44,6 +45,11 @@ import type {
   ToolCallEventResult,
   TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
+// WP-14c (hooks D): runtime import from the host package root. Both supported
+// hosts (1.8.0 and 1.10.0) export `parseSkillBlock` from `dist/index.d.ts`, so
+// the design's "skip the whole path when the import fails (older host)" branch
+// is unreachable on the floor host — no dynamic-import defence is built.
+import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import { buildClosedCardSnapshot, isExecutorFailure } from "../core/fold.ts";
 import type { MutableOrchestratorState, ToolResultLike } from "../core/fold.ts";
 import { scopeViolationsOf, taskResultsOf } from "../core/task-ledger.ts";
@@ -85,6 +91,13 @@ import type { DecisionCaller } from "../core/decision/caller.ts";
 import type { DecisionLog } from "../core/decision/log.ts";
 import { isDurableHost, isFinalReview, reviewContinuationBudget } from "./continuation-budget.ts";
 import { decisionStyleText, styleFromAskStyle } from "../core/decision-style.ts";
+// WP-14c (hooks D): runtime import of `skillRunPlan` (coordinator decision —
+// design §4.11's "hooks.ts does not import tools/" contradicts WP-14c's own
+// `skillRunPlan(...)` call; precedent: decision-style-ask.ts imports tools/
+// ask-user-question.ts, and handoff.ts does not import hooks.ts, so there is
+// no cycle).
+import { skillRunPlan } from "../tools/handoff.ts";
+import type { commitHandoff as CommitHandoffFn, HandoffResultDetails } from "../tools/handoff.ts";
 import type { RunInputRecord, SessionRuntime } from "./session-runtime.ts";
 
 // ---------------------------------------------------------------------------
@@ -108,7 +121,12 @@ export type ActivationPreconditionResult =
   | null
   | { readonly valid: boolean; readonly reason?: string };
 
-/** Everything hooks need from sibling modules, without importing them. */
+/**
+ * Everything hooks need from sibling modules, injected by the composition
+ * root. Since WP-14c the pure helpers `parseSkillBlock` (host package root)
+ * and `skillRunPlan` (`../tools/handoff.ts`) are imported directly; this
+ * contract itself stays injection-only.
+ */
 export interface OrchestratorHookCallbacks {
   /** One-shot conflict probe / optional tool registration (WP-10 registry). */
   probeOptionalTools(ctx: ExtensionContext): void | Promise<void>;
@@ -133,6 +151,16 @@ export interface OrchestratorHookCallbacks {
   decisionCaller?(): DecisionCaller | null;
   /** Local decisions.jsonl telemetry, or `null` when disabled. */
   decisionLog?(): DecisionLog | null;
+  /**
+   * WP-14c (hooks D, sync-v2 §4.11): programmatic handoff commit for the
+   * slash-skill direct path. Optional — when absent the direct path is
+   * skipped and the prompt goes through the normal planner flow (pre-14c
+   * callbacks are unaffected).
+   */
+  commitHandoff?: (
+    ctx: ExtensionContext,
+    input: Parameters<typeof CommitHandoffFn>[3],
+  ) => Promise<AgentToolResult<HandoffResultDetails>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1146,7 +1174,31 @@ export function registerOrchestratorHooks(
     }
 
     if (state.role !== null && !justActivated && event.messageType === "user") {
+      // WP-14c (hooks D, slash-skill direct): when the host already expanded
+      // the prompt's `/skill:<name>` gesture into a skill block, the run goes
+      // straight to the Executor through the injected `commitHandoff` (never
+      // through the handoff tool's execute, so no decision-style first ask
+      // fires here). Gated on the planner's first pass of a plan
+      // (`plan === null`), a user-closed session and the callback itself;
+      // everything else keeps the normal planner flow. The skill body stays
+      // in the user message — the committed plan only names the skill.
+      const commit = callbacks.commitHandoff;
+      const skillBlock =
+        commit !== undefined &&
+        state.role === "planner" &&
+        state.plan === null &&
+        !runtime.userClosed()
+          ? parseSkillBlock(event.prompt)
+          : null;
+      // Entry order is load-bearing: the user-turn transition lands the
+      // `user` entry first, then the handoff commit writes the executor
+      // entry.
       applyUserTurnTransition(ctx, event.prompt);
+      if (commit !== undefined && skillBlock !== null) {
+        await commit(ctx, {
+          plan: skillRunPlan(skillBlock.name, skillBlock.userMessage ?? ""),
+        });
+      }
     }
 
     runtime.requestRender();

@@ -33,7 +33,7 @@ import {
 } from "./src/runtime/virtual-model.ts";
 import { createAskUserQuestionTool } from "./src/tools/ask-user-question.ts";
 import { createGitInspectTool } from "./src/tools/git-inspect.ts";
-import { createHandoffTool } from "./src/tools/handoff.ts";
+import { commitHandoff, createHandoffTool } from "./src/tools/handoff.ts";
 import { probeAndRegisterOptionalTools, registerLoadTimeTools } from "./src/tools/registry.ts";
 import { createTodoWriteTool } from "./src/tools/todo-write.ts";
 import {
@@ -221,6 +221,9 @@ export function createOrchestratorExtension(
       isVirtualModel: (model) => isVirtualModel(model),
       decisionCaller: () => decisionCallerInstance,
       decisionLog: () => decisionLog,
+      // WP-14c (hooks D, sync-v2 §4.11): the slash-skill direct path commits
+      // through the same programmatic entry the handoff tool uses.
+      commitHandoff: (ctx, input) => commitHandoff(pi, runtime, ctx, input),
     });
 
     // 8. Spinner coupling. Start on `agent_start` (P1-10): a `_prepareRun()`
