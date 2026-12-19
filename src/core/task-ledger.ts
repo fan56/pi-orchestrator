@@ -25,6 +25,7 @@
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
+import { normalizeScopePath } from "./plan-tasks.ts";
 import { TASK_ERROR_MAX_CHARS, TASK_SUMMARY_MAX_CHARS } from "./task-types.ts";
 import type {
   PlanTaskSpec,
@@ -108,22 +109,8 @@ export function extractWriteTargets(toolName: string, args: unknown): readonly s
 
 // ---------------------------------------------------------------------------
 // Path scope matching (mirrors dsh write-scope-guard.ts + plan-validator.ts;
-// `normalizeScopePath` lives in plan-tasks.ts after WP-02 — duplicated here
-// because that module is not a dependency of this work package)
+// `normalizeScopePath` is shared with plan-tasks.ts since WP-03b)
 // ---------------------------------------------------------------------------
-
-/** Normalize a declared write path or directory prefix into POSIX form. */
-function normalizeScopePath(raw: string): string {
-  let normalized = raw.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
-  while (normalized.startsWith("./")) {
-    normalized = normalized.slice(2);
-  }
-  if (normalized === "" || normalized === ".") return normalized === "." ? "." : "";
-  if (normalized.length > 1 && normalized.endsWith("/")) {
-    normalized = normalized.slice(0, -1);
-  }
-  return normalized;
-}
 
 function globToRegex(pattern: string): RegExp {
   let regex = "^";

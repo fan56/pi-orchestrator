@@ -177,3 +177,45 @@ describe("validatePlanTasks", () => {
     assert.equal(res.maxWaveWidth, 1);
   });
 });
+
+// Golden equivalence for WP-03b: outputs captured from the pre-change module
+// before task-ledger.ts stopped carrying its private normalizeScopePath copy.
+describe("normalizeScopePath golden (WP-03b)", () => {
+  test("outputs match the values captured from the pre-change module", () => {
+    const inputs = [
+      "src/a.ts",
+      "./src\\foo//bar/",
+      "src/",
+      "./",
+      ".",
+      "",
+      "  src/x.ts  ",
+      "a\\b\\c.ts",
+      "././src",
+      "..",
+      "../x",
+      "/abs/path/",
+      "src//deep///f.ts",
+      "*",
+      "src/*.ts",
+    ];
+    const expected = [
+      "src/a.ts",
+      "src/foo/bar",
+      "src",
+      "",
+      ".",
+      "",
+      "src/x.ts",
+      "a/b/c.ts",
+      "src",
+      "..",
+      "../x",
+      "/abs/path",
+      "src/deep/f.ts",
+      "*",
+      "src/*.ts",
+    ];
+    assert.deepEqual(inputs.map(normalizeScopePath), expected);
+  });
+});

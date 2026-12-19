@@ -524,3 +524,143 @@ describe("taskResultsOf", () => {
     }
   });
 });
+
+// Golden equivalence for WP-03b: scope decisions captured from the
+// pre-change ledger (private normalizeScopePath copy) before it switched to
+// the shared implementation in plan-tasks.ts. Each case runs through the
+// public scopeViolationsOf surface, which exercises normalizeScopePath,
+// globToRegex and matchesEntry together.
+describe("path scope matching golden (WP-03b)", () => {
+  const runWith = (writes: readonly string[]): TaskRunState => {
+    const spec: PlanTaskSpec = {
+      id: "g",
+      dependsOn: [],
+      writes,
+      title: "golden",
+      instruction: "golden",
+      verify: "echo ok",
+    };
+    const started = startTaskRun([spec], ["g"], 1);
+    const outcome = applyTaskUpdate(started, { id: "g", status: "running" });
+    assert.equal(outcome.rejected, undefined);
+    return outcome.run;
+  };
+
+  test("scope decisions match the values captured from the pre-change ledger", () => {
+    const cases: readonly {
+      writes: readonly string[];
+      path: string;
+      cwd?: string;
+      violations: readonly string[];
+    }[] = [
+      {
+        writes: ["src"],
+        path: "src/a.ts",
+        violations: [],
+      },
+      {
+        writes: ["src"],
+        path: "srcx/a.ts",
+        violations: ['task "g" attempted "write" on "srcx/a.ts" outside allowed write scope [src]'],
+      },
+      {
+        writes: ["src/"],
+        path: "src/a.ts",
+        violations: [],
+      },
+      {
+        writes: ["./src"],
+        path: "src/a.ts",
+        violations: [],
+      },
+      {
+        writes: ["src/**/*.ts"],
+        path: "src/a/b/c.ts",
+        violations: [],
+      },
+      {
+        writes: ["src/**/*.ts"],
+        path: "src/a.md",
+        violations: ['task "g" attempted "write" on "src/a.md" outside allowed write scope [src/**/*.ts]'],
+      },
+      {
+        writes: ["src/*.ts"],
+        path: "src/b/c.ts",
+        violations: ['task "g" attempted "write" on "src/b/c.ts" outside allowed write scope [src/*.ts]'],
+      },
+      {
+        writes: ["src/*.ts"],
+        path: "src/b.ts",
+        violations: [],
+      },
+      {
+        writes: ["/work/gen/*.ts"],
+        path: "gen/x.ts",
+        violations: [],
+      },
+      {
+        writes: ["/work/gen/*.ts"],
+        path: "gen/x.js",
+        violations: ['task "g" attempted "write" on "gen/x.js" outside allowed write scope [/work/gen/*.ts]'],
+      },
+      {
+        writes: ["gen/../src"],
+        path: "src/a.ts",
+        violations: ['task "g" attempted "write" on "src/a.ts" outside allowed write scope [gen/../src]'],
+      },
+      {
+        writes: ["src", "docs/*.md"],
+        path: "docs/a.md",
+        violations: [],
+      },
+      {
+        writes: ["/other/abs"],
+        path: "src/a.ts",
+        violations: ['task "g" attempted "write" on "src/a.ts" outside allowed write scope [/other/abs]'],
+      },
+      {
+        writes: [],
+        path: "x",
+        violations: ['task "g" is read-only (writes: []); write call "write" recorded as a scope violation'],
+      },
+      {
+        writes: ["src?"],
+        path: "srcx",
+        violations: [],
+      },
+      {
+        writes: ["src/[ab].ts"],
+        path: "src/a.ts",
+        violations: ['task "g" attempted "write" on "src/a.ts" outside allowed write scope [src/[ab].ts]'],
+      },
+      {
+        writes: ["src/[ab].ts"],
+        path: "src/c.ts",
+        violations: ['task "g" attempted "write" on "src/c.ts" outside allowed write scope [src/[ab].ts]'],
+      },
+      {
+        writes: ["**/*.ts"],
+        path: "any/deep/file.ts",
+        violations: [],
+      },
+      {
+        writes: ["src"],
+        path: "../evil.txt",
+        violations: ['task "g" attempted "write" on "../evil.txt" outside allowed write scope [src]'],
+      },
+      {
+        writes: ["/work/src"],
+        path: "../evil.txt",
+        violations: ['task "g" attempted "write" on "../evil.txt" outside allowed write scope [/work/src]'],
+      },
+      {
+        writes: ["src/./sub//"],
+        path: "src/sub/f.ts",
+        violations: ['task "g" attempted "write" on "src/sub/f.ts" outside allowed write scope [src/./sub//]'],
+      },
+    ];
+    for (const { writes, path, cwd, violations } of cases) {
+      assert.deepEqual(scopeViolationsOf(runWith(writes), "write", { path }, cwd ?? "/work"), violations);
+    }
+  });
+});
