@@ -25,7 +25,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { MockSessionEntry } from "./harness.ts";
+import type { MockModel, MockSessionEntry } from "./harness.ts";
 import { createMockPiHarness, type MockPiHarness } from "./harness.ts";
 import { isVirtualModel, registerInitialVirtualModel } from "../../src/runtime/virtual-model.ts";
 import { registerOrchestratorCommands } from "../../src/runtime/commands.ts";
