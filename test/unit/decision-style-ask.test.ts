@@ -209,15 +209,61 @@ describe("createBeforeFirstHandoff", () => {
     assert.equal(existsSync(t.configPath), false);
   });
 
-  test("a cancelled panel aborts the handoff and leaves everything untouched", async () => {
+  test("a cancelled panel skips the ask and the handoff continues (user decision)", async () => {
     const t = track(tempRuntime());
     const ctx = stubCtx(() => Promise.resolve({ cancelled: true, answers: [] }), t.dir);
 
     const aborted = await createBeforeFirstHandoff(stubPi(), t.runtime)(ctx, undefined);
 
-    assert.equal(aborted, true);
-    assert.equal(t.runtime.decisionStyle, null);
-    assert.equal(existsSync(t.configPath), false);
+    assert.equal(aborted, false, "a cancel means skip-and-continue, not abort");
+    assert.deepEqual(
+      t.runtime.decisionStyle,
+      { asked: true, answered: false, categories: [] },
+      "the session records unanswered (agent decides from here on)",
+    );
+    assert.equal(existsSync(t.configPath), false, "a cancel must not write the config file");
+
+    // Same session, a later handoff never asks again after a cancel.
+    const abortedAgain = await createBeforeFirstHandoff(stubPi(), t.runtime)(ctx, undefined);
+    assert.equal(abortedAgain, false);
+    assert.equal(ctx.calls(), 1, "the panel must not open a second time in this session");
+  });
+
+  test("a cancelled panel resolves the pending phase-card row (no lingering pending)", async () => {
+    const t = track(tempRuntime());
+    const { roleEntry } = (() => {
+      let sequence = 0;
+      return {
+        roleEntry: (): Record<string, unknown> => {
+          sequence += 1;
+          return {
+            type: "custom",
+            customType: ENTRY_ROLE,
+            id: `role-${sequence}`,
+            timestamp: sequence * 100,
+            data: { v: 1, role: "planner", reason: "activate", plan: null, notes: null, reviewRound: 0, prev: null, selection: null },
+          };
+        },
+      };
+    })();
+    t.runtime.rehydrateFromBranch([roleEntry()]);
+    assert.equal(t.runtime.getState().role, "planner");
+
+    const ctx = stubCtx(() => Promise.resolve({ cancelled: true, answers: [] }), t.dir);
+    const aborted = await createBeforeFirstHandoff(stubPi(), t.runtime)(ctx, undefined);
+
+    assert.equal(aborted, false);
+    const card = t.runtime.getState().activeCard;
+    assert.ok(card !== null && card.kind === "phase");
+    assert.equal(card.card.asks.length, 1);
+    assert.equal(card.card.asks[0].callId, DECISION_STYLE_ASK_CALL_ID);
+    assert.notEqual(
+      card.card.asks[0].items[0].status,
+      "pending",
+      "the pending ask row must be overwritten on a cancel",
+    );
+    assert.equal(card.card.asks[0].items[0].status, "cancelled");
+    assert.equal(card.card.asks[0].items[0].answer, null);
   });
 
   test("an already-aborted signal aborts the handoff without asking", async () => {

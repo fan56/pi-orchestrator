@@ -148,6 +148,45 @@ describe("askUserQuestions", () => {
     assert.equal(calls, 0);
   });
 
+  // --- R-2: a rejecting UI stack must degrade to cancelled, never throw ---
+
+  test("a rejecting ui.select degrades to cancelled without throwing (rpc path)", async () => {
+    let selectCalls = 0;
+    const ui = {
+      select: () => {
+        selectCalls += 1;
+        return Promise.reject(new Error("rpc pipe broke"));
+      },
+      input: () => Promise.reject(new Error("rpc pipe broke")),
+    };
+    const ctx = { hasUI: true, mode: "rpc", ui } as unknown as ExtensionToolContext;
+
+    const result = await askUserQuestions(ctx, QUESTIONS);
+
+    assert.equal(result.status, "cancelled");
+    assert.deepEqual(result.answers, {});
+    assert.equal(selectCalls, 1, "the select path was reached exactly once");
+  });
+
+  test("a rejecting ui.input degrades to cancelled without throwing (rpc path)", async () => {
+    let inputCalls = 0;
+    const ui = {
+      // "Other..." routes to the free-text input, whose rejection must not throw.
+      select: () => Promise.resolve("Other..."),
+      input: () => {
+        inputCalls += 1;
+        return Promise.reject(new Error("rpc pipe broke"));
+      },
+    };
+    const ctx = { hasUI: true, mode: "rpc", ui } as unknown as ExtensionToolContext;
+
+    const result = await askUserQuestions(ctx, QUESTIONS);
+
+    assert.equal(result.status, "cancelled");
+    assert.deepEqual(result.answers, {});
+    assert.equal(inputCalls, 1, "the input path was reached exactly once");
+  });
+
   // --- WP-11b: the panel is closed when the helper settles without an answer ---
 
   test("WP-11b: timeoutMs hides the still-visible panel before reporting timeout", async () => {

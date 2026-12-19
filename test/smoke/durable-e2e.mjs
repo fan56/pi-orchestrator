@@ -137,6 +137,25 @@ function createRpcSession(child) {
       }
       event.receivedAt = Date.now();
       events.push(event);
+      // First-ask responder: the orchestration one-time decision-style ask
+      // surfaces as a `select` dialog over RPC. Cancel it (the extension then
+      // skips the ask and continues; no askStyle lands in the test config) so
+      // the chain is not parked on the 5-minute ask timeout.
+      if (
+        event.type === "extension_ui_request" &&
+        event.method === "select" &&
+        typeof event.title === "string" &&
+        event.title.startsWith("Decision style") &&
+        typeof event.id === "string"
+      ) {
+        try {
+          child.stdin.write(
+            `${JSON.stringify({ type: "extension_ui_response", id: event.id, cancelled: true })}\n`,
+          );
+        } catch {
+          // The child may already be gone; the scenario assertions handle that.
+        }
+      }
       if (typeof event.id === "string" && pending.has(event.id)) {
         const { resolve } = pending.get(event.id);
         pending.delete(event.id);
@@ -1025,6 +1044,21 @@ async function main() {
       "D8 assertion3: anchor notice injected exactly once (no duplication across the chain)",
       anchorTotal >= 1 && anchorRequests === anchorTotal && firstExecutorAnchor === 1,
       `total=${anchorTotal} requestsWithAnchor=${anchorRequests} occurrencesPerRequest=[${anchorCounts.join(",")}] firstExecutor=${firstExecutorAnchor}`,
+    );
+
+    // First ask: the client cancelled the Decision style select, and the chain
+    // still ran to completion (skip = continue, no askStyle in the test config).
+    const firstAskSelects = rpc.events.filter(
+      (event) =>
+        event.type === "extension_ui_request" &&
+        event.method === "select" &&
+        typeof event.title === "string" &&
+        event.title.startsWith("Decision style"),
+    );
+    expect(
+      "D11 first ask: the Decision style select was cancelled by the client and the chain still settled (planner, done)",
+      firstAskSelects.length >= 1 && Boolean(doneStatus),
+      `selectRequests=${firstAskSelects.length} titles=${JSON.stringify(firstAskSelects.map((event) => event.title))} doneStatus=${Boolean(doneStatus)}`,
     );
 
     expect("D9 durable rpc stderr has zero error output", !/(error|failed)/i.test(stderr), `stderr=${JSON.stringify(stderr.slice(0, 200))}`);

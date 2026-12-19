@@ -44,6 +44,9 @@ interface NormalizedQuestion extends AskQuestionInput {
 const OTHER_LABEL = "Other...";
 const MAX_QUESTIONS = 8;
 
+/** Never-throw degradation (R-2): a rejecting UI stack reads as "cancelled". */
+const CANCELLED_OVERLAY: AskOverlayResult = { cancelled: true, answers: [] };
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -236,13 +239,13 @@ export function createAskUserQuestionTool(runtime: AskUserQuestionRuntime) {
       let reason: AskUserQuestionDetails["reason"] = "answered";
 
       if (ctx.mode === "rpc") {
-        result = await collectViaSelect(ctx.ui, questions, signal);
+        result = await collectViaSelect(ctx.ui, questions, signal).catch(() => CANCELLED_OVERLAY);
       } else {
         const overlay: AskOverlayResult | undefined = await runAskOverlay(ctx.ui, questions, signal)
           .catch(() => undefined);
         result =
           overlay === undefined || overlay === null || typeof overlay.cancelled !== "boolean"
-            ? await collectViaSelect(ctx.ui, questions, signal)
+            ? await collectViaSelect(ctx.ui, questions, signal).catch(() => CANCELLED_OVERLAY)
             : overlay;
       }
       result = rekeyAnswers(questions, result);
@@ -333,6 +336,9 @@ export async function askUserQuestions(
           : overlay,
       );
   }
+  // R-2: the helper's contract is to never end by throwing. A UI stack that
+  // rejects (broken RPC pipe, hostile stub) degrades to "cancelled".
+  pending = pending.catch(() => CANCELLED_OVERLAY);
   // Swallow a late rejection when the timeout already won the race below.
   pending.catch(() => {});
 

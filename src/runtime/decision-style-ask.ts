@@ -9,10 +9,11 @@
  * `runtime.decisionStyle` for this session and persisted best-effort to the
  * GLOBAL config layer's `askStyle`, so later sessions skip the ask.
  *
- * Every outcome lets the handoff proceed (`false`) except an external
- * cancellation (`true`): answered, empty selection ("check nothing"), timeout
- * and no-UI degrades all continue the run; only `cancelled` / an already
- * aborted `signal` aborts it.
+ * Every outcome lets the handoff proceed (`false`) except an already aborted
+ * `signal` (`true`): answered, empty selection ("check nothing"), timeout,
+ * no-UI degrades and a cancelled panel all continue the run. A cancel means
+ * "skip the ask this session — the agent decides" (user decision); only an
+ * already aborted `signal` aborts the handoff.
  *
  * This module is NOT imported by `hooks.ts`; the composition root (WP-15)
  * passes `createBeforeFirstHandoff(pi, runtime)` into `createHandoffTool`.
@@ -98,14 +99,20 @@ export function createBeforeFirstHandoff(
       // stack degrades exactly like "unavailable" instead of failing the handoff.
       result = { status: "unavailable", answers: {} };
     }
-    if (signal?.aborted) return true;
+    if (signal?.aborted) {
+      // The whole run is being torn down: abort, but clear the pending ask row
+      // first so it does not linger on the phase card (R-3).
+      recordCancelledRow(runtime, question.id, question.question);
+      return true;
+    }
 
-    if (result.status === "cancelled") return true;
-
+    // cancelled = skip (user decision): like timeout / unavailable, the panel
+    // was never really answered — record the unanswered session style, write no
+    // config, and let the handoff proceed.
     const style: DecisionStyle =
       result.status === "answered"
         ? (styleFromFirstAsk(result.answers) ?? decisionStyleUnanswered())
-        : // timeout / unavailable: the panel was never really answered.
+        : // timeout / unavailable / cancelled: the panel was never really answered.
           decisionStyleUnanswered();
     runtime.decisionStyle = style;
 
@@ -138,6 +145,21 @@ function recordAskRow(runtime: SessionRuntime, batch: PhaseAskBatch): void {
   } catch {
     // The ask row is display-only; a card failure must never break the handoff.
   }
+}
+
+/**
+ * Overwrite the pending first-ask row with the final "cancelled" state so no
+ * exit path leaves a pending row behind (R-3). Best-effort like {@link recordAskRow}.
+ */
+function recordCancelledRow(
+  runtime: SessionRuntime,
+  questionId: string,
+  questionText: string,
+): void {
+  recordAskRow(runtime, {
+    callId: DECISION_STYLE_ASK_CALL_ID,
+    items: [{ id: questionId, question: questionText, answer: null, status: "cancelled" }],
+  });
 }
 
 /**

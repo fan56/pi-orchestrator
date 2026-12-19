@@ -464,28 +464,40 @@ describe("composition root wiring (WP-15)", () => {
     const harness = harnessWithConfig({ askStyle: "none" });
     await plannerFirstPass(harness);
 
-    // The result queue stays EMPTY: if the ask popped, ui.custom would resolve
-    // undefined, the select degradation would return cancelled, and the hook
-    // would abort the handoff — success here therefore proves no ask happened.
+    // Direct "did the panel open" probe: ui.custom consumes from this queue.
+    // A sentinel left unconsumed after the handoff proves the panel never
+    // popped (under cancel = skip-and-continue, an aborted handoff can no
+    // longer serve as the not-asked signal).
+    const sentinel = { cancelled: false, answers: [] };
+    harness.uiCustomResultQueue.push(sentinel);
+
     const result = await executeHandoff(harness);
     assert.notEqual(result.isError, true, "a configured askStyle must skip the ask");
+    assert.equal(harness.uiCustomResultQueue.length, 1, "the panel must not open");
+    assert.equal(harness.uiCustomResultQueue[0], sentinel, "the sentinel must stay unconsumed");
 
     const file = JSON.parse(harness.readConfigForTest()) as { askStyle?: string };
     assert.equal(file.askStyle, "none", "the configured value must stay untouched");
   });
 
-  test("a cancelled first ask aborts the handoff and writes no config", async () => {
+  test("a cancelled first ask skips the ask and the handoff continues with no config write", async () => {
     const harness = harnessWithConfig({});
     await plannerFirstPass(harness);
 
     harness.uiCustomResultQueue.push({ cancelled: true, answers: [] });
 
     const result = await executeHandoff(harness);
-    assert.equal(result.isError, true, "a cancelled ask must abort the handoff");
-    assert.equal(result.details?.error, "aborted by beforeFirstHandoff");
+    assert.notEqual(result.isError, true, "a cancelled ask must not abort the handoff (skip)");
 
     const file = JSON.parse(harness.readConfigForTest()) as { askStyle?: string };
     assert.equal(file.askStyle ?? "", "", "a cancelled ask must not persist askStyle");
+
+    // Same session: the second handoff attempt must not pop the panel again.
+    const sentinel = { cancelled: false, answers: [] };
+    harness.uiCustomResultQueue.push(sentinel);
+    await executeHandoff(harness);
+    assert.equal(harness.uiCustomResultQueue.length, 1, "no second ask in this session");
+    assert.equal(harness.uiCustomResultQueue[0], sentinel, "the sentinel must stay unconsumed");
   });
 
   test("status: no configured style reads as not set (asks once), extras read as none", async () => {
