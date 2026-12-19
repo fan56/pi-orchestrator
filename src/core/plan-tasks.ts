@@ -42,7 +42,14 @@ export function normalizeScopePath(raw: string): string {
   while (normalized.startsWith("./")) {
     normalized = normalized.slice(2);
   }
-  if (normalized === "" || normalized === ".") return normalized === "." ? "." : "";
+  if (normalized === "") {
+    // "" here means either empty input (stays "") or the input was only
+    // "./" prefixes — the whole repository, normalized to "." so that
+    // pathsOverlap treats it as overlapping everything (matches the
+    // ledger's matchesEntry, where "" and "." are both repo-wide).
+    return raw.trim() === "" ? "" : ".";
+  }
+  if (normalized === ".") return ".";
   if (normalized.length > 1 && normalized.endsWith("/")) {
     normalized = normalized.slice(0, -1);
   }
@@ -161,6 +168,10 @@ export function validatePlanTasks(
 
   for (let i = 0; i < tasks.length; i++) {
     const task = tasks[i]!;
+    if (typeof task !== "object" || task === null) {
+      errors.push(`tasks[${i}] must be an object`);
+      continue;
+    }
     const label = typeof task.id === "string" && task.id !== "" ? `task "${task.id}"` : `tasks[${i}]`;
     if (typeof task.id !== "string" || !TASK_ID_RE.test(task.id)) {
       errors.push(`${label} id must match ${TASK_ID_RE.source}`);

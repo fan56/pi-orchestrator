@@ -25,6 +25,9 @@ const task = (over: Partial<PlanTaskSpec> & { id: string }): PlanTaskSpec => ({
 describe("normalizeScopePath / pathsOverlap", () => {
   test("handles files, dirs, and globs accurately", () => {
     assert.equal(normalizeScopePath("./src\\foo//bar/"), "src/foo/bar");
+    assert.equal(normalizeScopePath("./"), ".");
+    assert.equal(pathsOverlap("./", "src/a.ts"), true);
+    assert.equal(pathsOverlap(".", "src/a.ts"), true);
     assert.equal(pathsOverlap("src/a.ts", "src/a.ts"), true);
     assert.equal(pathsOverlap("src", "src/a.ts"), true);
     assert.equal(pathsOverlap("src/a.ts", "src"), true);
@@ -180,6 +183,8 @@ describe("validatePlanTasks", () => {
 
 // Golden equivalence for WP-03b: outputs captured from the pre-change module
 // before task-ledger.ts stopped carrying its private normalizeScopePath copy.
+// One deliberate deviation since the capture: "./" normalizes to "." (whole
+// repository) instead of "" (R-6).
 describe("normalizeScopePath golden (WP-03b)", () => {
   test("outputs match the values captured from the pre-change module", () => {
     const inputs = [
@@ -203,7 +208,7 @@ describe("normalizeScopePath golden (WP-03b)", () => {
       "src/a.ts",
       "src/foo/bar",
       "src",
-      "",
+      ".",
       ".",
       "",
       "src/x.ts",
@@ -217,5 +222,28 @@ describe("normalizeScopePath golden (WP-03b)", () => {
       "src/*.ts",
     ];
     assert.deepEqual(inputs.map(normalizeScopePath), expected);
+  });
+});
+
+describe("validatePlanTasks non-object elements (R-7)", () => {
+  test("null / number / string / array elements are rejected without throwing", () => {
+    for (const element of [null, 42, "x", []]) {
+      const res = validatePlanTasks([element as unknown as PlanTaskSpec]);
+      assert.equal(res.ok, false);
+      assert.deepEqual(res.order, []);
+      assert.ok(res.errors.length > 0, `expected errors for ${JSON.stringify(element)}`);
+      if (element === null || typeof element !== "object") {
+        assert.ok(
+          res.errors.some((e) => e.includes("must be an object")),
+          `expected a "must be an object" error for ${JSON.stringify(element)}: ${res.errors.join("; ")}`,
+        );
+      }
+    }
+  });
+
+  test("a valid task next to a non-object element still reports the bad slot", () => {
+    const res = validatePlanTasks([task({ id: "ok" }), null as unknown as PlanTaskSpec]);
+    assert.equal(res.ok, false);
+    assert.match(res.errors.join("\n"), /tasks\[1\] must be an object/);
   });
 });

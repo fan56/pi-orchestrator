@@ -290,6 +290,12 @@ export function createTaskUpdateTool(pi: ExtensionAPI, runtime: SessionRuntime):
         const outcome = applyTaskUpdate(run, { id: params.id, status: "running" });
         if (outcome.rejected !== undefined) return deny(outcome.rejected);
         const baseline = await captureBaseline(pi, ctx.cwd, signal);
+        // The git probe above can take seconds; `off` / a session reset /
+        // a role switch may have replaced or cleared the run meanwhile.
+        // Only write the stale pre-await run back when it is still live.
+        if (runtime.taskRun !== run || runtime.getState().role !== "executor") {
+          return deny("this task run is no longer active; the running update was discarded");
+        }
         runtime.taskRun = withBaselineOn(outcome.run, params.id, baseline);
         return result(`Task "${params.id}" is now running.`, {
           status: "running",
@@ -299,6 +305,11 @@ export function createTaskUpdateTool(pi: ExtensionAPI, runtime: SessionRuntime):
 
       const current = run.tasks.find((task) => task.id === params.id);
       const filesChanged = await computeFilesChanged(pi, ctx.cwd, current?.baseline, signal);
+      // Same cross-await guard as the running branch: do not resurrect a run
+      // that was replaced or cleared while the git probes were in flight.
+      if (runtime.taskRun !== run || runtime.getState().role !== "executor") {
+        return deny("this task run is no longer active; the update was discarded");
+      }
       const update: TaskUpdate =
         params.status === "completed"
           ? {

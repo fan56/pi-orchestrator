@@ -342,3 +342,76 @@ describe("orchestrator_task_update filesChanged", () => {
     assert.equal(runtime.taskRun?.tasks[0]?.filesChanged.length, 0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Cross-await identity guard (R-1): a git probe can take seconds; `off`,
+// a session reset or a role switch may clear or replace the run meanwhile.
+// ---------------------------------------------------------------------------
+
+describe("orchestrator_task_update cross-await identity guard", () => {
+  /** fakePi whose exec runs `mutate` on the first call (mid-await mutation). */
+  function fakePiMutating(dir: string, mutate: () => void): ExtensionAPI {
+    const pi = fakePi(dir);
+    const original = pi.exec.bind(pi);
+    let first = true;
+    (pi as unknown as { exec: unknown }).exec = async (
+      command: string,
+      args: string[],
+      options: { cwd?: string; timeout?: number; maxBuffer?: number },
+    ): Promise<ExecOutcome> => {
+      if (first) {
+        first = false;
+        mutate();
+      }
+      return original(command, args, options);
+    };
+    return pi;
+  }
+
+  test("running: a run cleared mid-exec is not resurrected and the update is discarded", async () => {
+    const dir = makePlainDir();
+    const runtime = runtimeAs("executor", [spec("a")]);
+    const pi = fakePiMutating(dir, () => {
+      runtime.taskRun = null;
+    });
+
+    const result = await call(toolOf(runtime, pi), { id: "a", status: "running" }, dir);
+    assert.equal(result.isError, true);
+    assert.match(result.text, /no longer active/);
+    assert.equal(runtime.taskRun, null);
+  });
+
+  test("running: a run replaced mid-exec is not overwritten with the stale one", async () => {
+    const dir = makePlainDir();
+    const runtime = runtimeAs("executor", [spec("a")]);
+    const replacement = startTaskRun([spec("b")], ["b"], 1);
+    const pi = fakePiMutating(dir, () => {
+      runtime.taskRun = replacement;
+    });
+
+    const result = await call(toolOf(runtime, pi), { id: "a", status: "running" }, dir);
+    assert.equal(result.isError, true);
+    assert.match(result.text, /no longer active/);
+    assert.equal(runtime.taskRun, replacement);
+    assert.equal(runtime.taskRun?.tasks[0]?.id, "b");
+  });
+
+  test("completed: a run cleared mid-exec is not resurrected", async () => {
+    const dir = makeRepo();
+    const runtime = runtimeAs("executor", [spec("a")]);
+    const started = await call(toolOf(runtime, fakePi(dir)), { id: "a", status: "running" }, dir);
+    assert.equal(started.isError, false);
+
+    const pi = fakePiMutating(dir, () => {
+      runtime.taskRun = null;
+    });
+    const result = await call(
+      toolOf(runtime, pi),
+      { id: "a", status: "completed", summary: "ok" },
+      dir,
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.text, /no longer active/);
+    assert.equal(runtime.taskRun, null);
+  });
+});
