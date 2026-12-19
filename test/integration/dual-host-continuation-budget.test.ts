@@ -16,13 +16,17 @@
  *         (warning once, handoff blocked), then the done boundary with no
  *         continuation request;
  *   I-C2  stable 6-round chain identical to the 0.2.1 baseline;
- *   I-C3  each busy-time queued input reserves one continuation;
+ *   I-C3  (v4.1 rule 6b) a host-held queue keeps the reserve across the
+ *         settle edge until the input is delivered into the continued
+ *         context; a settle edge with no host queue zeroes the reserve and
+ *         the final review stays at round 5;
  *   I-C4  `finalReview` is cleared by a user turn, off, settled and
  *         `session_start`;
  *   I-C5  every continue:true passes through `isFinalReview`; the done
  *         boundary after the final review requests no continuation;
  *   I-C6  an input sent during the final review: the done entry is written
- *         via `appendEntry` and the late-input warning fires once.
+ *         via `appendEntry`, the late-input warning fires once and the
+ *         rule 6a chain-end notice does not repeat it.
  *
  * Durable is simulated through `PI_DURABLE_SESSION_ID` (the env signal
  * `isDurableHost` reads in the real pi-durable-tui host).
@@ -152,6 +156,21 @@ async function executorSettle(harness: MockPiHarness): Promise<{
   return harness.dispatchAgentBeforeSettle({ outcome: "completed" });
 }
 
+/** Toggle the host-side pending-message queue the settle guard reads. */
+function setPendingMessages(harness: MockPiHarness, value: boolean): void {
+  (harness.getContext() as unknown as { setPendingMessages(value: boolean): void }).setPendingMessages(
+    value,
+  );
+}
+
+/** One request context carrying a system message plus one user text. */
+function contextWithUserText(text: string): unknown[] {
+  return [
+    { role: "system", content: "base", sections: {}, timestamp: 0 },
+    { role: "user", content: [{ type: "text", text }] },
+  ];
+}
+
 /**
  * The planner sends the work back. The continued segment starts with
  * `turn_start`, whose reconciliation folds the committed review boundary
@@ -275,31 +294,93 @@ test("I-C2 stable: the same 6-round chain matches the 0.2.1 baseline exactly", a
 });
 
 // ---------------------------------------------------------------------------
-// I-C3: each busy-time queued input reserves one continuation
+// I-C3 (v4.1 rule 6b): the reserve only survives a settle edge while the
+// host actually holds queued inputs — the zeroing point is the settle edge
+// itself, not the chain end
 // ---------------------------------------------------------------------------
 
-test("I-C3 durable: every busy-time queued input costs one continuation of the budget", async () => {
+test("I-C3a durable: with the host holding the queue the settle edge keeps the reserve; delivery into the continued context refunds it", async () => {
   const { harness, runtime } = await setup();
   try {
     setDurable(true);
     await startExecutorChain(harness, runtime);
 
+    // The host really holds two busy-time inputs (A-2 true branch, harness
+    // simulation): the settle guard early-exits — no boundary drafts, no
+    // continuation request — and the reserve must NOT be zeroed at the edge.
+    setPendingMessages(harness, true);
     await harness.dispatchInput({ text: "also tweak the header", source: "interactive" });
     await harness.dispatchInput({ text: "and the footer", source: "interactive" });
     assert.equal(runtime.queuedInputsInChain, 2, "both busy-time inputs are counted");
-    // budget = max(1, 5 - 2) = 3 → the 3rd settle is already the final review.
-    const expectedBudget = HOST_CONTINUATION_HARD_MAX - 2;
-    for (let round = 1; round <= expectedBudget - 1; round += 1) {
-      const settle = await executorSettle(harness);
-      assert.equal(settle.continue, true);
-      assert.equal(runtime.finalReview, false, `round ${round}: budget not yet spent`);
+    const settle = await executorSettle(harness);
+    assert.equal(settle.continue, false, "queued input: the continuation belongs to the host");
+    assert.equal(settle.entries.length, 0, "the guard early-exit stages nothing");
+    assert.equal(
+      runtime.queuedInputsInChain,
+      2,
+      "the settle edge must not zero the reserve while the host holds the inputs",
+    );
+
+    // The host continues the run on its queue; the first input reaches the
+    // continued segment's request context and refunds its reserve.
+    await harness.emitContextWithSystem(contextWithUserText("also tweak the header"));
+    assert.equal(runtime.queuedInputsInChain, 1, "delivered: the reserve is refunded");
+    assert.equal(runtime.undeliveredRunInputs.length, 1, "delivered: out of the notice queue");
+
+    // With the host queue drained the settle reviews normally again.
+    setPendingMessages(harness, false);
+    const review = await executorSettle(harness);
+    assert.equal(review.continue, true, "with the queue drained the ordinary review continues");
+    assert.equal(runtime.queuedInputsInChain, 0, "the edge zeroed the drained reserve");
+    assert.equal(runtime.finalReview, false, "round 1 is not the final review");
+    assert.equal(runtime.chainContinues, 1);
+  } finally {
+    setDurable(false);
+    harness.dispose();
+  }
+});
+
+test("I-C3b durable: with an empty host queue the settle edge zeroes the reserve and the final review stays at round 5", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    setDurable(true);
+    await startExecutorChain(harness, runtime);
+
+    // A-2 measured false: the host silently drops the busy-time input, so
+    // `hasPendingMessages()` is false at the settle edge. The reserve is
+    // observable right up to the boundary…
+    setPendingMessages(harness, false);
+    await harness.dispatchInput({ text: "doomed input", source: "interactive" });
+    assert.equal(runtime.queuedInputsInChain, 1, "the dropped input still holds a reserve before the settle");
+    // …and the edge zeroes it BEFORE the final-review decision reads it, so
+    // the dropped input never tightens the budget.
+    const settle = await executorSettle(harness);
+    assert.equal(settle.continue, true);
+    assert.equal(
+      runtime.queuedInputsInChain,
+      0,
+      "the settle edge with an empty host queue zeroes the dropped inputs' reserve",
+    );
+    assert.equal(runtime.finalReview, false, "round 1: the dropped input must not pull the final review forward");
+
+    // Rounds 2-4 stay ordinary and the final review is round 5, exactly like
+    // the no-input chain (I-C1).
+    for (let round = 2; round <= HOST_CONTINUATION_HARD_MAX - 1; round += 1) {
       await sendBack(harness, runtime);
+      const ordinary = await executorSettle(harness);
+      assert.equal(ordinary.continue, true, `round ${round}: budget not yet spent`);
+      assert.equal(runtime.finalReview, false, `round ${round}: not the final review yet`);
     }
+    await sendBack(harness, runtime);
     const finalSettle = await executorSettle(harness);
     assert.equal(finalSettle.continue, true);
-    assert.equal(runtime.finalReview, true, `round ${expectedBudget}: 2 queued inputs pull the final review forward`);
+    assert.equal(
+      runtime.finalReview,
+      true,
+      `round ${HOST_CONTINUATION_HARD_MAX}: the final review is NOT pulled forward by dropped inputs`,
+    );
     assert.equal(noticeOf(finalSettle).content, NOTICES.finalReview);
-    assert.equal(runtime.chainContinues, expectedBudget);
+    assert.equal(runtime.chainContinues, HOST_CONTINUATION_HARD_MAX);
   } finally {
     setDurable(false);
     harness.dispose();

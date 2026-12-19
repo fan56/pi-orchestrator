@@ -1022,22 +1022,25 @@ test("I-R23 entering the context refunds the reserve; the settle boundary withou
     await harness.dispatchAgentSettled(false);
     assert.equal(undeliveredNotices(harness).length, 0, "a delivered input never notifies");
 
-    // Refund site 2: the settle edge (the host's settleRun → agent_settled)
-    // with no host-queued input zeroes the reserve of inputs the host
-    // dropped; the notice queue survives until after the notice fires.
+    // Refund site 2 (rule 6b): the settle edge ITSELF — with no host-queued
+    // input the boundary zeroes the reserve of inputs the host dropped,
+    // BEFORE `agent_settled`'s plain chain-end reset; the notice queue
+    // survives until after the notice fires.
     await startExecutorRun(harness, runtime);
     await harness.dispatchInput({ text: "doomed input", source: "interactive" });
     assert.equal(runtime.queuedInputsInChain, 1);
     assert.equal(runtime.undeliveredRunInputs.length, 1);
     await harness.dispatchAgentEnd();
     setPendingMessages(harness, false);
-    await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
-    await harness.dispatchAgentSettled(false);
+    const settle = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
     assert.equal(
       runtime.queuedInputsInChain,
       0,
-      "the settle edge zeroes the dropped inputs' reserve",
+      "the settle edge (agent_before_settle) zeroes the dropped inputs' reserve",
     );
+    assert.equal(settle.continue, true, "the review continuation is not tightened by dropped inputs");
+    await harness.dispatchAgentSettled(false);
+    assert.equal(runtime.queuedInputsInChain, 0);
     const notices = undeliveredNotices(harness);
     assert.equal(notices.length, 1);
     assert.match(notices[0].message, /doomed input/);

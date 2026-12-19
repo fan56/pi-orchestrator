@@ -1390,10 +1390,20 @@ export function registerOrchestratorHooks(
       // the not-yet-in-context marker would early-exit a settle whose queue
       // is actually empty — the chain would settle with neither review nor
       // done after the executor's run (design §3.1 rule 6).
+      const pending = ctx.hasPendingMessages();
+      // Rule 6b (v4.1): at every settle edge where the host holds NO queued
+      // input, every busy-time input of this chain was either delivered (its
+      // reserve was already refunded per request) or silently dropped by the
+      // host (A-2) — dropped inputs never cost the host a continuation, so
+      // the whole reserve zeroes HERE, before the final-review / budget
+      // decisions below read it. With `pending` true the guard below
+      // early-exits and the reserve stays (the host really is holding
+      // inputs, and they may still cost it one continuation each).
+      if (!pending) runtime.queuedInputsInChain = 0;
       if (
         state.role === null ||
         runtime.pendingOff ||
-        ctx.hasPendingMessages() ||
+        pending ||
         !callbacks.isVirtualModel(ctx.model)
       ) {
         return undefined;
@@ -1587,11 +1597,10 @@ export function registerOrchestratorHooks(
     runtime.finalReview = false;
     lateInputDuringFinalReview = false;
     runtime.chainContinues = 0;
-    // C-05d rule 6b (v4.1): the host's settleRun edge (this event) zeroes the
-    // busy-input continuation reserve — inputs the host dropped (A-2) or
-    // drained never cost this chain a continuation; inputs still queued at
-    // the edge belong to the NEXT chain, whose counter starts at 0 anyway.
-    // The notice queue below deliberately survives this zeroing (rule 6a).
+    // Plain chain-end reset (rule 6b's real zeroing happens at the settle
+    // edge in `agent_before_settle`): the counter must not survive into the
+    // next chain, whose counter starts at 0 anyway. The notice queue below
+    // deliberately survives until after the rule 6a notice fired.
     runtime.queuedInputsInChain = 0;
     // C-05d rule 6a (v4.1, A-2 measured false): busy-time inputs that never
     // entered a request context were silently dropped by the host — they are
