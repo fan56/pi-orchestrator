@@ -54,6 +54,10 @@ pi -e npm:@aiwayds/pi-orchestrator
 
 The Planner can ask clarifying questions through `ask_user_question` (interactive in the TUI, with a plain-text fallback elsewhere). During review, a send-back via `orchestrator_handoff` with notes restarts the Executor at the next round; once `maxReviewRounds` is reached, the Planner reports the outcome instead.
 
+Two `/orchestrator status` lines reflect this round of features. `Decision style:` shows the session's recorded first-ask style when there is one (the joined category list, or `none` when the panel was answered empty or got no answer); without a session style it shows the configured `askStyle` the same way, or `not set (asks once)` when nothing is configured — the next first handoff asks once. `Planner extra tools:` lists the effective extra Planner tools (names already on the built-in allowlist or owned by this extension are excluded), or `none`.
+
+`/orchestrator off` deactivates immediately when idle: it writes the off entry, clears the session-scoped orchestration state and restores a physical model — the model selected before activation, else the Planner route, else the first available non-virtual model. While a run is in progress the off is deferred to the end of the current step (`Orchestrator will turn off after the current step.`), and orchestration-owned tools are refused until it lands. When orchestration is already inactive it reports `Orchestrator is already inactive.`. If no physical model can be restored it warns `Orchestrator could not restore a physical model. Select one manually with /model.`
+
 ## Configuration
 
 All settings live in `~/.pi/agent/pi-orchestrator.json`, or in `<PI_CODING_AGENT_DIR>/pi-orchestrator.json` when that variable is set. No project files are written. You can also edit the file with `/orchestrator config`.
@@ -64,9 +68,12 @@ All settings live in `~/.pi/agent/pi-orchestrator.json`, or in `<PI_CODING_AGENT
 | `workspaceScoped` | `true` | Allow `workspaces[cwd]` overrides |
 | `planner`, `executor` | empty | `{ provider, model, effort }`; both must be set, must not be the virtual model, and must differ |
 | `combos` | `{}` | Named planner/executor pairs (global-only); the name `orchestrator` is reserved and a combo exposes the virtual model `orchestrator/<name>` |
-| `executorStepCap` | `30` | Step guardrail, `5`–`500` |
+| `executorStepCap` | `0` | Step guardrail, `0`–`500`; `0` disables the cap (no step limit) |
 | `toolFailThreshold` | `2` | Consecutive failures before review, `1`–`20` |
 | `maxReviewRounds` | `10` | Maximum send-back rounds, `1`–`20` |
+| `askStyle` | `""` | Decision style for plan-level decisions: `""` (or whitespace) = not configured, so the first handoff asks once; `none` (case-insensitive) = every category is agent-decided; anything else is a separator-separated category list (`,` `、` `，` `;` `；` and newlines all split). A non-empty workspace value overrides the global one; a blank workspace value counts as unset and falls back to the global layer |
+| `plannerExtraTools` | `[]` | Extra tool names the Planner may call beyond its built-in read-only allowlist. A workspace key replaces the global list (`[]` clears it). Names already on the built-in allowlist or registered by this extension are ignored, so an owned tool cannot be admitted as an "extra" |
+| `muteIntermediateText` | `true` | Mute the native assistant body during orchestration (ADR-0005) |
 | `quotaEnabled` | `false` | Show the provider quota chip in the Dock (global-only) |
 | `decisionEnabled` | `false` | Decision layer master switch; the three site switches below still need to be on (global-only) |
 | `decisionClassify` | `false` | Classify incoming user turns (planner-planning hint; global-only) |
@@ -78,9 +85,29 @@ All settings live in `~/.pi/agent/pi-orchestrator.json`, or in `<PI_CODING_AGENT
 | `decisionReviewMode` | `hint` | `hint` (advisory) or `gate` (auto-accept above threshold; global-only) |
 | `decisionReviewThreshold` | `0.7` | Accept threshold for `gate` mode, `0`–`1` (global-only) |
 | `decisionLogRetentionDays` | `7` | Days to keep `<agentDir>/orchestrator/decisions.jsonl`, `1`–`30` (global-only) |
-| `workspaces` | `{}` | Per-directory overrides of the workspace-scoped keys above (routes, caps, `maxReviewRounds`; quota & decision keys are global-only) |
+| `workspaces` | `{}` | Per-directory overrides of the workspace-scoped keys above (routes, caps, `maxReviewRounds`, `askStyle`, `plannerExtraTools`; quota & decision keys are global-only) |
 
 `effort` is `""` (inherit) or one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Changes are picked up at the next lifecycle point; no reload is needed.
+
+## Decision style first ask and `/skill:` direct runs
+
+### The decision-style first ask
+
+Before the first handoff of a plan, if no decision style is recorded for this session and no `askStyle` is configured (in either layer), the loop asks you once — a multi-select panel (`Technical decisions` / `Security decisions` / `Scope changes`, plus anything typed as free text) — which categories of decisions need your sign-off. It asks at most once per session; a configured `askStyle` short-circuits the panel entirely. Every outcome lets the handoff proceed, with one exception:
+
+- **Answered** — the selection is recorded for this session and persisted best-effort to the global layer's `askStyle`, so later sessions skip the ask. An empty selection is saved as `none`. If the save fails you get a one-line notice; the style still applies to this session.
+- **Esc or cancel** — the panel is skipped and the run continues: this handoff proceeds, you are not asked again this session, nothing is written to the config, and every decision category stays agent-decided.
+- **No UI** (print mode, `pi -p`) — the panel never opens; the handoff continues directly.
+- **No response for 5 minutes** — the panel closes and the run continues (unanswered).
+- **Abort signal** — the only outcome that stops the run: this handoff aborts.
+
+If you drive pi with `--mode rpc`, and your client does not answer the selection box per the protocol, the first handoff stalls until that 5-minute timeout elapses and then continues. pi-durable-tui's built-in TUI is not affected (it uses the overlay path). The ask is deliberately bounded by the timeout, so an unresponsive client can only delay a run, never hang it.
+
+### `/skill:<name>` direct runs
+
+When the first word of your submitted text is `/skill:<name>` **and** the host has expanded that gesture into a same-named skill block inside the message, the run goes straight to the Executor: the plan merely names the skill (the skill body stays in your message) and the planning pass is skipped. Both conditions must hold. The direct path sends no hidden notice and does not fire the decision-style first ask — that ask is skipped for the direct run and for the review of the same plan; a later user turn that goes through `orchestrator_handoff` still asks (as long as no style is configured yet).
+
+Anything else keeps the normal Planner flow: pasting the expanded skill text by hand without typing the `/skill:` gesture; a gesture whose name does not match the expanded block's name; and input submitted while a run is busy (on pi-durable-tui such input is queued for the chain's end) — the gesture marker is recorded only for idle submissions, so busy-time input keeps the normal Planner flow. One narrow window is known: a `/skill:x` submitted in the very turn that just activated orchestration does not take the direct path (the activation turn is excluded from it), and the gesture marker recorded for that submission is not consumed there.
 
 ## Using it on pi-durable-tui
 
@@ -103,6 +130,8 @@ These are the differences you may actually notice on pi-durable-tui, compared wi
 3. **A user task gets at most 5 review rounds, and the 5th is the final one.** The host rejects any further continuation, so on the final review round the Planner's handoff is refused with a notice and it reports the outcome instead. You will never see the host's own continuation-limit error. Regular pi keeps its configured `maxReviewRounds` and is unaffected.
 4. **Messages sent while the agent is running may be dropped by the host.** pi-durable-tui acknowledges them but neither processes nor saves them. The orchestrator cannot recover them; when the run ends it shows one warning listing the original text of every message that was not processed, so you can resend them.
 5. **Smaller differences.** `/fork` keeps the orchestration role entries; `/tree` starts a new session on this host instead of navigating in place; an automatic compact does not re-hydrate the orchestration state (role and plan carry over unaffected; step counters continue from memory).
+6. **After `/resume`, `/orchestrator off` restores only the Planner route.** The physical model selected before activation is remembered in memory for the session only and is cleared on every session start, so after `/resume` an `off` falls back to the Planner route (and to the first available non-virtual model if that fails).
+7. **Pressing Stop during a review defers the completion banner.** When the user presses Stop during a review, the `done(aborted)` completion banner is deferred to the user's next message (the same deferral already used when Stop interrupts the Executor). If the session ends or is resumed with `/resume` before another user message arrives, that banner is lost, and until then the status card keeps rendering as running.
 
 ## More docs & Development
 
