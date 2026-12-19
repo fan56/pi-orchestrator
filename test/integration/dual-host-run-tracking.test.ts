@@ -766,7 +766,7 @@ test("I-R16 request-first non-settle continuation with an unentered input writes
 
     // A-1 request-first: the first request arrives before agent_start and
     // does NOT contain the queued input's text.
-    const messages = await harness.dispatchFirstRunRequest([
+    await harness.dispatchFirstRunRequest([
       { role: "system", content: "base", sections: {}, timestamp: 0 },
       { role: "user", content: [{ type: "text", text: "unrelated retry context" }] },
     ]);
@@ -774,7 +774,6 @@ test("I-R16 request-first non-settle continuation with an unentered input writes
     assert.equal(roleEntries(harness, "user").length, usersBefore, "no user entry (F-1)");
     assert.ok(runtime.undeliveredRunInputs.length > 0, "the text never matched: the marker stays");
     assert.equal(runtime.getState().role, "executor", "the role is kept across the continuation");
-    assert.ok(Array.isArray(messages));
   } finally {
     harness.dispose();
   }

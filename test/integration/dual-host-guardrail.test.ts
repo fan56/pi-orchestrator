@@ -237,19 +237,15 @@ test("I-G2 durable: step cap reached leaves turn_end silent and settle writes pr
 });
 
 // ---------------------------------------------------------------------------
-// I-G3: cap=0 means unlimited (runtime-injected; the config schema rejects 0)
+// I-G3: executorStepCap=0 is a legal config value meaning "no step cap"
 // ---------------------------------------------------------------------------
 
-test("I-G3 durable: executorStepCap=0 (runtime-injected) never trips the progress guardrail in 40 steps", async () => {
-  const { harness, runtime } = await setup();
+test("I-G3 durable: executorStepCap=0 disables the step cap — 40 steps never trip the progress guardrail", async () => {
+  // `0` is the schema's legal default (`EXECUTOR_STEP_CAP = { min: 0, ... }`,
+  // WP-06c): the `cap > 0` guard in `executorGuardrail` treats it as
+  // "unlimited steps", so the ordinary review continuation survives.
+  const { harness, runtime } = await setup({ config: { executorStepCap: 0 } });
   try {
-    // The config schema rejects 0, so the injection goes straight into the
-    // runtime's effective-config read, exactly the seam hooks.ts consumes.
-    const baseConfig = runtime.getEffectiveConfig.bind(runtime);
-    type EffectiveConfig = ReturnType<SessionRuntime["getEffectiveConfig"]>;
-    (runtime as unknown as { getEffectiveConfig: (cwd: string) => EffectiveConfig }).getEffectiveConfig =
-      (cwd: string) => ({ ...baseConfig(cwd), executorStepCap: 0 });
-
     setDurable(true);
     await activate(harness, runtime);
     await harness.dispatchBeforeAgentStart("user", "long executor run");
