@@ -18,6 +18,13 @@
  *   3. chain settles as execute -> review -> done; `/orchestrator status`
  *      reports `planner, done`; the anchor notice is injected exactly once.
  *
+ * C-10b adds two more scenarios, each with its own durable process and mock:
+ * queued-input timing (tags Q and N) and the six-round rejection (tag S), which
+ * reverse-verifies the continuation budget (design §3.3, §4.3 assertion 4):
+ * every review hands back to the executor, the 5th review becomes the final
+ * one, its handoff is denied, and the chain still settles as done without the
+ * host ever printing `continuation limit reached (5)`.
+ *
  * HARD ISOLATION: the durable process only ever sees the temporary agent dir;
  * the real `~/.pi/agent/experimental/durable-tui-sessions` listing is compared
  * before/after and must not gain entries. The mock listens on 127.0.0.1 only.
@@ -52,6 +59,12 @@ const HANDOFF_TOOL = "orchestrator_handoff";
 const HANDOFF_BLOCK_TEXT = "only available to Planner";
 const ANCHOR_TEXT = "Handoff accepted — you are the Executor now.";
 const REVIEW_NOTICE_TEXT = "Executor stopped. Review its work against the Plan";
+// C-10b six-round rejection needles, verbatim from src (NOTICES.finalReview in
+// src/core/prompts.ts; FINAL_REVIEW_HANDOFF_BLOCK in src/runtime/hooks.ts).
+const FINAL_REVIEW_NOTICE_TEXT =
+  "Host continuation limit reached: this is the final review round. Do not call orchestrator_handoff — verify the work against the plan, then report the outcome to the user.";
+const FINAL_REVIEW_HANDOFF_BLOCK_TEXT =
+  "Review round limit reached (host continuation limit); report the outcome to the user.";
 
 const PLAN =
   "# Durable e2e smoke plan\n\n## Goal\nRead the seed file and confirm its content.\n\n## Steps\n1. Read seed.txt.\n2. Report the file content.\n\n## Verification\n1. seed.txt was read successfully.";
@@ -607,6 +620,232 @@ async function runQueuedInputTimingScenario({ label, withExtension }) {
   }
 }
 
+/**
+ * C-10b scenario (design §3.3 / §4.3 assertion 4): the review-side planner
+ * hands the task back to the executor after EVERY review round, so the chain
+ * keeps spending executor→review continuations until the host cap of 5 is
+ * reached. The orchestrator's continuation budget must make the 5th review
+ * the final one: its request carries the finalReview notice, a handoff there
+ * is hard-denied with the budget block reason, and the chain settles as done
+ * — so the durable host never raises `continuation limit reached (5)` on
+ * stderr and no extension_error is emitted.
+ */
+async function runSixRoundRejectionScenario() {
+  section("Six-round rejection — every review hands back; the budget closes the 5th round");
+  const tag = "S";
+  const mock = await createMockProvider({ defaultText: "mock reply" });
+  const config = makeOrchestratorConfig(
+    { provider: "smoke", id: "planner-smoke" },
+    { provider: "smoke", id: "executor-smoke" },
+  );
+  const agentDir = makeAgentDir("durable-e2e-six-round", config);
+  const modelsJson = {
+    providers: {
+      smoke: {
+        name: "Smoke Mock",
+        baseUrl: mock.baseUrl,
+        apiKey: "smoke-local-mock-key",
+        api: "openai-completions",
+        models: [
+          { id: "planner-smoke", name: "Planner Smoke", reasoning: true, input: ["text"], contextWindow: 200000, maxTokens: 8192 },
+          { id: "executor-smoke", name: "Executor Smoke", reasoning: true, input: ["text"], contextWindow: 200000, maxTokens: 8192 },
+        ],
+      },
+    },
+  };
+  writeFileSync(join(agentDir, "models.json"), `${JSON.stringify(modelsJson, null, 2)}\n`);
+  writeFileSync(join(agentDir, "seed.txt"), "seed content for the six-round rejection scenario\n");
+
+  const chain = {
+    executorRequests: 0,
+    plannerRequests: 0,
+    reviewRounds: 0,
+    reviewIndexes: [],
+    finalReviewFirstIndex: -1,
+    blockSeen: false,
+  };
+  mock.setScript((record) => {
+    const body = record.body;
+    const raw = JSON.stringify(body);
+    if (isExecutorRequest(body)) {
+      chain.executorRequests += 1;
+      return {
+        text: `Executor round ${chain.executorRequests}: seed.txt was read and its content reported; the work is complete.`,
+      };
+    }
+    chain.plannerRequests += 1;
+    // The budget-denied handoff comes back as a tool result: close the final
+    // review with a plain reply so the chain settles as done.
+    if (raw.includes(FINAL_REVIEW_HANDOFF_BLOCK_TEXT)) {
+      chain.blockSeen = true;
+      return { text: "Review complete: the executor read seed.txt and reported the result. The task is done." };
+    }
+    // Reviews 1..4 carry the regular review notice; the final round carries
+    // the finalReview notice instead of it.
+    if (raw.includes(REVIEW_NOTICE_TEXT) || raw.includes(FINAL_REVIEW_NOTICE_TEXT)) {
+      chain.reviewRounds += 1;
+      chain.reviewIndexes.push(record.index);
+      if (chain.finalReviewFirstIndex < 0 && raw.includes(FINAL_REVIEW_NOTICE_TEXT)) {
+        chain.finalReviewFirstIndex = record.index;
+      }
+      // Pressure: even the final review tries to hand back once more; the
+      // orchestrator must deny this call instead of spending a 6th
+      // continuation the durable host would reject.
+      return { text: "Review: sending the work back for another round.", toolCalls: [{ name: HANDOFF_TOOL, arguments: { plan: PLAN } }] };
+    }
+    // Initial planner pass: hand off the plan to the executor.
+    return { text: "Planning the task.", toolCalls: [{ name: HANDOFF_TOOL, arguments: { plan: PLAN } }] };
+  });
+
+  // Isolation identical to the other scenarios: temp agent dir only.
+  const child = spawn(PI, [DURABLE_ENTRY, "-e", EXT_DIR, "--mode", "rpc"], {
+    cwd: agentDir,
+    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const rpc = createRpcSession(child);
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const exited = new Promise((done) => child.on("close", (code) => done(code)));
+  const hardStop = setTimeout(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }, 150_000);
+
+  const dumpSequence = () => {
+    process.stdout.write(`MEASURED ${tag} request sequence (${mock.requests.length} requests):\n`);
+    for (const record of mock.requests) {
+      const raw = JSON.stringify(record.body);
+      process.stdout.write(
+        `MEASURED ${tag} seq=${record.index} role=${requestRole(record.body)} ` +
+          `reviewNotice=${raw.includes(REVIEW_NOTICE_TEXT) ? "yes" : "no"} ` +
+          `finalReviewNotice=${raw.includes(FINAL_REVIEW_NOTICE_TEXT) ? "yes" : "no"} ` +
+          `handoffBlockedResult=${raw.includes(FINAL_REVIEW_HANDOFF_BLOCK_TEXT) ? "yes" : "no"} ` +
+          `roles=${JSON.stringify(messageCensus(record.body))}\n`,
+      );
+    }
+    process.stdout.write(`MEASURED ${tag} host continuations spent (executor->review transitions): ${chain.reviewRounds} (host hard cap 5)\n`);
+  };
+
+  let scenarioError = null;
+  try {
+    await rpc.request({ id: "s-models", type: "get_available_models" }, 30_000);
+    await rpc.request({ id: "s-on", type: "prompt", message: "/orchestrator on" }, 30_000);
+    await rpc.request({ id: "s-task", type: "prompt", message: TASK }, 30_000);
+    await rpc.waitFor(
+      () => {
+        const last = mock.requests[mock.requests.length - 1];
+        return (
+          chain.blockSeen &&
+          chain.executorRequests === 5 &&
+          chain.reviewRounds === 5 &&
+          last !== undefined &&
+          lastSettleAt(rpc.events) >= last.at &&
+          Date.now() - last.at > 2_000
+        );
+      },
+      100_000,
+      "six-round chain to settle and quiesce (5 reviews, blocked handoff, done)",
+    );
+    await sleep(300);
+
+    const statusCallAt = Date.now();
+    await rpc.request({ id: "s-status", type: "prompt", message: "/orchestrator status" }, 30_000);
+    await sleep(300);
+    const statusOutput = rpc.events
+      .filter(
+        (event) =>
+          event.type === "extension_ui_request" &&
+          event.method === "notify" &&
+          typeof event.message === "string" &&
+          (event.receivedAt ?? 0) >= statusCallAt,
+      )
+      .map((event) => event.message);
+
+    // ------------------------------------------------------------------
+    // Measurements
+    // ------------------------------------------------------------------
+    dumpSequence();
+    process.stdout.write(
+      `MEASURED ${tag} totals: requests=${mock.requests.length} planner=${chain.plannerRequests} executor=${chain.executorRequests} reviews=${chain.reviewRounds} handoffDenied=${chain.blockSeen ? "yes" : "no"}\n`,
+    );
+    process.stdout.write(`MEASURED ${tag} stderr patterns: continuationLimitReached5=${/continuation limit reached \(5\)/.test(stderr)} extensionError=${/extension_error/i.test(stderr)}\n`);
+
+    // ------------------------------------------------------------------
+    // Hard assertions (design §4.3 assertion 4)
+    // ------------------------------------------------------------------
+    expect(
+      "S1 assertion4a: executor requests are exactly 5 (initial run + 4 hand-backs)",
+      chain.executorRequests === 5,
+      `executor=${chain.executorRequests} planner=${chain.plannerRequests} reviews=${chain.reviewRounds} requests=${mock.requests.length}`,
+    );
+
+    const fifthReviewIndex = chain.reviewIndexes[4];
+    const finalReviewFirstSeen = mock.requests.findIndex((record) => JSON.stringify(record.body).includes(FINAL_REVIEW_NOTICE_TEXT));
+    expect(
+      "S2 assertion4b: the 5th review request is the final review — it first carries the full finalReview notice",
+      chain.reviewRounds === 5 &&
+        fifthReviewIndex !== undefined &&
+        finalReviewFirstSeen === fifthReviewIndex,
+      `reviewIndexes=${JSON.stringify(chain.reviewIndexes)} finalReviewFirstSeen=${finalReviewFirstSeen} needleInFifth=${fifthReviewIndex !== undefined ? JSON.stringify(mock.requests[fifthReviewIndex].body).includes(FINAL_REVIEW_NOTICE_TEXT) : "missing"}`,
+    );
+
+    const blockResultObserved = mock.requests.some((record) => JSON.stringify(record.body).includes(FINAL_REVIEW_HANDOFF_BLOCK_TEXT));
+    expect(
+      "S3 assertion4c: the handoff after the final review started is denied with the budget block reason",
+      chain.blockSeen && blockResultObserved,
+      `denied=${chain.blockSeen} blockReasonInContext=${blockResultObserved}`,
+    );
+
+    const doneStatus = statusOutput.find((message) => message.includes("active (planner, done)"));
+    expect(
+      "S4 assertion4d: /orchestrator status reports active (planner, done)",
+      Boolean(doneStatus),
+      `notices=${JSON.stringify(statusOutput.filter((message) => message.includes("Orchestrator:")).slice(-3))}`,
+    );
+
+    const hostLimitOnStderr = /continuation limit reached \(5\)/.test(stderr);
+    const extErrorOnStderr = /extension_error/i.test(stderr);
+    expect(
+      "S5 assertion4e: stderr has no host continuation-limit error and no extension_error",
+      !hostLimitOnStderr && !extErrorOnStderr,
+      `hostLimit=${hostLimitOnStderr} extError=${extErrorOnStderr} stderr=${JSON.stringify(stderr.slice(0, 200))}`,
+    );
+  } catch (error) {
+    scenarioError = error;
+    dumpSequence();
+  } finally {
+    clearTimeout(hardStop);
+    try {
+      child.stdin.end();
+    } catch {
+      // Already gone.
+    }
+    await Promise.race([
+      exited,
+      sleep(5_000).then(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already gone.
+        }
+        return -1;
+      }),
+    ]);
+    dumpSessionTranscript(agentDir, tag);
+    await mock.close();
+    if (scenarioError !== null) {
+      expect("S0 six-round rejection scenario harness completed", false, String(scenarioError?.message ?? scenarioError).slice(0, 300));
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 async function main() {
   section("Durable e2e (C-10a) — real pi-durable-tui rpc run against a local SSE mock");
@@ -815,6 +1054,9 @@ async function main() {
   // timing WITHOUT the orchestrator extension (plain-text stub, --no-extensions).
   await runQueuedInputTimingScenario({ label: "C-10b with orchestrator", withExtension: true });
   await runQueuedInputTimingScenario({ label: "C-10b no orchestrator (host-only attribution)", withExtension: false });
+  // C-10b part 2: reverse-verify the continuation budget under six-round
+  // rejection pressure (its own durable process + mock, design §4.3 assertion 4).
+  await runSixRoundRejectionScenario();
 
   const sessionsAfter = listRealDurableSessions();
   const newSessions = sessionsAfter.filter((name) => !sessionsBefore.includes(name));
