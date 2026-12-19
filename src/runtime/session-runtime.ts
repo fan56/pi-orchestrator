@@ -40,8 +40,10 @@ import type {
   RouteConfig,
 } from "../core/types.ts";
 import type { DecisionStyle } from "../core/decision-style.ts";
+import { settleTaskRun, taskResultsOf } from "../core/task-ledger.ts";
 import type { TaskRunState } from "../core/task-types.ts";
 import { ConfigStore } from "../infra/config-store.ts";
+import { writeTaskResults } from "../infra/plan-artifacts.ts";
 
 // ---------------------------------------------------------------------------
 // Public contracts
@@ -350,6 +352,22 @@ export class SessionRuntime {
   }
 
   /**
+   * WP-14a: close the round's task ledger — settle the open task run and
+   * persist `results-<round>.json` (best-effort; a failed write never
+   * throws). Called from BOTH review entry points in hooks.ts (the stable
+   * `turn_end` boundary and the `agent_before_settle` executor branch) AFTER
+   * the boundary entries are determined. The run itself is NOT cleared here:
+   * only `done` and `off` clear `runtime.taskRun`, so the planner's review
+   * tail keeps rendering the settled `<task_results>` ledger.
+   */
+  settleTaskRunLedger(sessionId: string): void {
+    const run = this.taskRun;
+    if (run === null) return;
+    this.taskRun = settleTaskRun(run, Date.now());
+    writeTaskResults(sessionId, this.taskRun.round, taskResultsOf(this.taskRun));
+  }
+
+  /**
    * WP-13b (H3): true only when the user explicitly closed an ACTIVE
    * orchestration with off. The fold's INITIAL state also carries
    * `reason: "off"` (`createInitialState()`), so
@@ -616,6 +634,10 @@ export class SessionRuntime {
     const time = parseEntryTimestamp(entry);
     let applied = false;
     if (isRoleEntry(entry)) {
+      // WP-14a: a landing role entry ends the resume display — the tail's
+      // `resume` flag is cleared exactly once per resume segment, at the next
+      // role entry write (user turn, handoff, review transition, done, off).
+      this.resumePending = false;
       const data = asRecord(read(record, "data"));
       const parsed = data === null ? null : parseRoleEntryData(data);
       if (parsed !== null) {

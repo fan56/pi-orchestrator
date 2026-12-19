@@ -46,6 +46,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { buildClosedCardSnapshot, isExecutorFailure } from "../core/fold.ts";
 import type { MutableOrchestratorState, ToolResultLike } from "../core/fold.ts";
+import { scopeViolationsOf, taskResultsOf } from "../core/task-ledger.ts";
 import {
   effectivePlannerExtraTools,
   executorDenialReason,
@@ -377,9 +378,27 @@ function selectRoute(route: RouteConfig): RoleSelection {
   };
 }
 
-function capText(text: string, limit: number): string {
-  return text.length > limit ? text.slice(0, limit) : text;
-}
+  function capText(text: string, limit: number): string {
+    return text.length > limit ? text.slice(0, limit) : text;
+  }
+
+  /**
+   * The session id for plan-artifact writes, read defensively: older hosts
+   * (and the test doubles) may not expose `sessionManager.getSessionId`.
+   * An empty id degrades to the shared artifacts subdirectory — the writes
+   * are best-effort either way.
+   */
+  function sessionIdOf(ctx: ExtensionContext): string {
+    const manager = ctx.sessionManager as { getSessionId?: unknown } | undefined;
+    const get = manager?.getSessionId;
+    if (typeof get !== "function") return "";
+    try {
+      const id = (get as () => unknown).call(manager);
+      return typeof id === "string" ? id : "";
+    } catch {
+      return "";
+    }
+  }
 
 /** Cap on the classify/goal de-dup indexes (P2-7 style bounding). */
 const DECISION_DEDUP_CAP = 2000;
@@ -568,25 +587,32 @@ export function registerOrchestratorHooks(
       const style = runtime.decisionStyle ?? styleFromAskStyle(config.askStyle);
       const styleText = decisionStyleText(style);
       const extraTools = effectivePlannerExtraTools(config.plannerExtraTools);
+      // WP-14a: the authoritative `<task_results>` ledger, read live from the
+      // open task run; empty until a handoff opened one (rendered in the
+      // review mode only, after settleTaskRunLedger closed the round).
+      const taskResults = runtime.taskRun === null ? [] : taskResultsOf(runtime.taskRun);
       return plannerStateNotice({
         plan: state.plan,
         reviewRound: state.reviewRound,
         maxReviewRounds: config.maxReviewRounds,
         planTruncated: state.planTruncated === true,
         // The live interrupted invariant (fold: prev executor + user reason,
-        // plan dropped). TODO(WP-14a): also true on a Stop-recovery resume
-        // (pendingAbortResume consumption).
+        // plan dropped). A Stop during the Executor reaches the same
+        // invariant through the user turn that drops the aborted marker;
+        // a non-user-driven Stop recovery rides `resume` below instead.
         interrupted: state.plan === null && state.prev === "executor" && state.reason === "user",
-        // TODO(WP-14a): loop-continue resume flag (previous reply was neither
-        // a handoff nor a delivery).
-        resume: false,
+        // WP-14a: true while a Stop-recovery resume segment is pending;
+        // cleared when the next role entry lands (session-runtime fold).
+        resume: runtime.resumePending,
         // Compat-line field: the durable continuation budget's closing pass.
         finalReview: runtime.finalReview,
         ...(styleText !== "" ? { decisionStyleText: styleText } : {}),
         ...(extraTools.length > 0 ? { extraTools } : {}),
-        // TODO(WP-14a): authoritative `<task_results>` ledger (runtime.taskRun).
-        // Persistent per-phase decision text replaces the v1 one-off slots in
-        // WP-14a; the transient hint consumed above rides the tail meanwhile.
+        ...(taskResults.length > 0 ? { taskResults } : {}),
+        // One-shot decision-layer hints ride the tail (WP-13a); their
+        // consume-once semantics are deliberate (A2) — they never persist
+        // across requests. The per-phase persistent fields above carry
+        // everything §4.2 allows into the tail.
         ...(hints.decisionText !== null && hints.decisionText !== ""
           ? { decisionText: hints.decisionText }
           : {}),
@@ -596,8 +622,8 @@ export function registerOrchestratorHooks(
       plan: state.plan ?? "",
       notes: state.notes ?? null,
       planTruncated: state.planTruncated === true,
-      // TODO(WP-14a): interrupted-Executor resume lead.
-      resume: false,
+      // WP-14a: true while a Stop-recovery resume segment is pending.
+      resume: runtime.resumePending,
       stepCap: config.executorStepCap,
       toolFailThreshold: config.toolFailThreshold,
       // TODO(WP-14a): task graph + execution order from the handed-off plan.
@@ -657,6 +683,29 @@ export function registerOrchestratorHooks(
     readonly details: OrchestratorNoticeDetails;
   } {
     return { type: "custom_message", customType: MSG_NOTICE, content, display: false, details };
+  }
+
+  /**
+   * WP-14a (behavior 5): append the write-scope breaches of one tool call to
+   * the currently running task's `scopeViolations` (record-only; dsh denies,
+   * pi keeps evidence). The run is rebuilt immutably; no running task or no
+   * breach leaves everything untouched.
+   */
+  function recordTaskScopeViolations(toolName: string, args: unknown, cwd: string): void {
+    const run = runtime.taskRun;
+    if (run === null) return;
+    const violations = scopeViolationsOf(run, toolName, args, cwd);
+    if (violations.length === 0) return;
+    const index = run.tasks.findIndex((task) => task.status === "running");
+    if (index < 0) return;
+    runtime.taskRun = {
+      ...run,
+      tasks: run.tasks.map((task, position) =>
+        position === index
+          ? { ...task, scopeViolations: [...task.scopeViolations, ...violations] }
+          : task,
+      ),
+    };
   }
 
   // -- decision layer (all fire-and-forget: the loop never awaits) ----------
@@ -767,6 +816,32 @@ export function registerOrchestratorHooks(
   // byte-for-byte identical to the previously inlined block.
 
   /**
+   * WP-14a (behavior 2): the `done(aborted)` entry for a Stop-interrupted
+   * planner review. Since WP-14a, `agent_settled` only stages the resume
+   * marker instead of writing this entry; it lands here, when the user's
+   * next turn opens — BEFORE the `user` entry, so the fold sees the closed
+   * round first (the entry order is load-bearing).
+   */
+  function writeAbortResumeDone(ctx: ExtensionContext): void {
+    const state = runtime.getState();
+    const config = runtime.getEffectiveConfig(ctx.cwd);
+    appendRole(
+      ctx,
+      roleData("planner", "done", {
+        plan: state.plan,
+        notes: state.notes,
+        reviewRound: state.reviewRound,
+        prev: "planner",
+        selection: selectRoute(config.planner),
+        phase: state.activity,
+        phaseSteps: state.turnSteps,
+        aborted: true,
+        summary: capText(NOTICES.abortedSummary, SUMMARY_MAX_CHARS),
+      }),
+    );
+  }
+
+  /**
    * Seal the open phase card (unless it is an empty activate shell) and write
    * the `user` role entry that opens the next planner turn.
    */
@@ -777,6 +852,20 @@ export function registerOrchestratorHooks(
     runtime.userTurnInRun = true;
     runtime.finalReview = false;
     lateInputDuringFinalReview = false;
+    // WP-14a (behavior 2): consume the abort-resume marker. A planner-review
+    // Stop writes its `done(aborted)` entry FIRST (see above); an executor
+    // marker is dropped — the `user` entry itself produces the interrupted
+    // invariant (prev executor + user reason, plan dropped). Either way the
+    // marker cannot survive into the new turn.
+    if (runtime.pendingAbortResume !== null) {
+      if (runtime.pendingAbortResume.kind === "planner-review") {
+        writeAbortResumeDone(ctx);
+        // A done closes the round's task ledger (done and off are the only
+        // clears; the review/resume path above deliberately keeps it open).
+        runtime.taskRun = null;
+      }
+      runtime.pendingAbortResume = null;
+    }
     // Decision layer: classify + goal-check the incoming turn. Fire-and-
     // forget — the loop's timing never depends on the decision model.
     classifyUserTurn(prompt);
@@ -1151,6 +1240,22 @@ export function registerOrchestratorHooks(
     const compensated =
       !runtime.runStarted && runtime.chainActive ? ensureRunStarted(ctx) : false;
     if (!compensated) reconcile(ctx);
+    // WP-14a (behavior 3): non-user-driven Stop recovery. A staged
+    // abort-resume marker meeting a run that started WITHOUT a user turn
+    // (`userTurnInRun` false — per the v4 contract only
+    // `applyUserTurnTransition` sets it) becomes a pending resume: the tail
+    // carries `resume` for this segment and the review round stays
+    // untouched. No role entry is written here. `resumePending` clears when
+    // the next role entry lands (session-runtime fold).
+    if (
+      runtime.pendingAbortResume !== null &&
+      runtime.chainActive &&
+      runtime.runStarted &&
+      !runtime.userTurnInRun
+    ) {
+      runtime.resumePending = true;
+      runtime.pendingAbortResume = null;
+    }
     // C-05c rule 6 / C-05d rule 6b (v4.1): an undelivered busy-time input
     // confirmed inside a request context leaves the notice queue (rule 6a)
     // and refunds its continuation reserve — it no longer tightens the
@@ -1278,7 +1383,7 @@ export function registerOrchestratorHooks(
     return undefined;
   });
 
-  pi.on("tool_call", (event): ToolCallEventResult | undefined => {
+  pi.on("tool_call", (event, ctx): ToolCallEventResult | undefined => {
     const state = runtime.getState();
     // P1-4: fall back to the committed role when no step lock is present.
     const effectiveRole = runtime.stepRole ?? state.role;
@@ -1297,9 +1402,19 @@ export function registerOrchestratorHooks(
     // Planner positive allowlist. Applies to nested (`parentToolCallId`) calls
     // too — `plannerDenialReason` returns `string | null`, so `!== null` blocks.
     // It also denies `orchestrator_task_update` (the Executor's reporting tool
-    // is deliberately not on the Planner allowlist, sync-v2 §4.4).
+    // is deliberately not on the Planner allowlist, sync-v2 §4.4). WP-14a:
+    // configured extra tools bypass the allowlist, so they ride the context —
+    // recomputed per call from the live config; empty extras keep the
+    // context-less call (byte-identical denial text).
     if (effectiveRole === "planner") {
-      const denial = plannerDenialReason(event.toolName, event.input);
+      const extraTools = effectivePlannerExtraTools(
+        runtime.getEffectiveConfig(ctx.cwd).plannerExtraTools,
+      );
+      const denial = plannerDenialReason(
+        event.toolName,
+        event.input,
+        extraTools.length > 0 ? { extraTools: new Set(extraTools) } : undefined,
+      );
       if (denial !== null) return { block: true, reason: denial };
     }
 
@@ -1337,6 +1452,14 @@ export function registerOrchestratorHooks(
     // both hosts (tool_call is bridged by stable and durable alike).
     if (runtime.finalReview && effectiveRole === "planner" && event.toolName === "orchestrator_handoff") {
       return { block: true, reason: FINAL_REVIEW_HANDOFF_BLOCK };
+    }
+
+    // WP-14a (behavior 5): record-only write-scope evidence. A write call
+    // outside the running task's declared scope (or any write against a
+    // read-only task) is appended to that task's `scopeViolations`, so the
+    // planner's `<task_results>` ledger carries it. Nothing is denied.
+    if (runtime.taskRun !== null && state.role !== null) {
+      recordTaskScopeViolations(event.toolName, event.input, ctx.cwd);
     }
 
     if (state.role !== null) runtime.registerMutedToolCall(event.toolCallId, event.toolName);
@@ -1497,6 +1620,11 @@ export function registerOrchestratorHooks(
     const content = byFailures
       ? NOTICES.toolFailures(state.consecutiveFailures)
       : NOTICES.progress(state.executorSteps);
+    // WP-14a (behavior 5): the entries above are determined — close the
+    // round's task ledger before the review entries are handed back. The
+    // run is NOT cleared: the planner's review tail keeps the settled
+    // `<task_results>` ledger until done / off.
+    runtime.settleTaskRunLedger(sessionIdOf(ctx));
     return {
       entries: [
         { type: "custom", customType: ENTRY_ROLE, data: roleData("planner", reason, roleEntry) },
@@ -1593,6 +1721,12 @@ export function registerOrchestratorHooks(
               : finalRound
                 ? NOTICES.finalReview
                 : NOTICES.review;
+        // WP-14a (behavior 5): the entries below are determined — close the
+        // round's task ledger here too, so a durable host (which discards
+        // `turn_end` drafts and relies on this settle branch as the only
+        // review path) settles the same way the stable `turn_end` boundary
+        // does. The run stays open for the planner's review tail.
+        runtime.settleTaskRunLedger(sessionIdOf(ctx));
         return {
           entries: [
             {
@@ -1626,6 +1760,12 @@ export function registerOrchestratorHooks(
         const lateInputReport = lateInputDuringFinalReview;
         runtime.finalReview = false;
         lateInputDuringFinalReview = false;
+        // WP-14a (behavior 5): a done closes the round's task ledger. Both
+        // return shapes below (the direct `pi.appendEntry` write when the
+        // continuation budget is spent, and the empty-entries budget return)
+        // pass through here, so the clear does not depend on reading the
+        // returned entries back.
+        runtime.taskRun = null;
         const durationMs =
           state.turnStartedAt === null || state.turnStartedAt <= 0
             ? undefined
@@ -1791,37 +1931,24 @@ export function registerOrchestratorHooks(
     }
 
     const state = runtime.getState();
-    if (
-      event.aborted &&
-      state.role === "planner" &&
-      state.plan !== null &&
-      state.reason !== "done" &&
-      !runtime.pendingOff
-    ) {
-      const config = runtime.getEffectiveConfig(ctx.cwd);
-      const durationMs =
-        state.turnStartedAt === null || state.turnStartedAt <= 0
-          ? undefined
-          : Math.max(0, Date.now() - state.turnStartedAt);
-      appendRole(
-        ctx,
-        roleData(
-          "planner",
-          "done",
-          {
-            plan: state.plan,
-            notes: state.notes,
-            reviewRound: state.reviewRound,
-            prev: "planner",
-            selection: selectRoute(config.planner),
-            phase: state.activity,
-            phaseSteps: state.turnSteps,
-            aborted: true,
-            ...(durationMs !== undefined ? { durationMs } : {}),
-            summary: capText(NOTICES.abortedSummary, SUMMARY_MAX_CHARS),
-          }
-        ),
-      );
+    // WP-14a (behavior 1): Stop recovery. An abort no longer writes a
+    // `done(aborted)` entry here — it stages a resume marker that the next
+    // run consumes:
+    //   - planner review with a plan → `planner-review`: the entry is written
+    //     by the user turn that follows (behavior 2), or the marker becomes a
+    //     pending resume for a non-user-driven run (behavior 3); the review
+    //     round and the task ledger stay untouched.
+    //   - executor mid-run → `executor`: the aborted Executor keeps the fold
+    //     in place (unchanged behavior); the marker only records the resume
+    //     intent.
+    // An off landing above already cleared the marker via
+    // `resetSessionScopedState()`.
+    if (event.aborted && !runtime.pendingOff) {
+      if (state.role === "planner" && state.plan !== null && state.reason !== "done") {
+        runtime.pendingAbortResume = { kind: "planner-review" };
+      } else if (state.role === "executor") {
+        runtime.pendingAbortResume = { kind: "executor" };
+      }
     }
   });
 
