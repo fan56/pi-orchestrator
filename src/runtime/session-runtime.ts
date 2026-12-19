@@ -39,6 +39,8 @@ import type {
   PhaseAskBatch,
   RouteConfig,
 } from "../core/types.ts";
+import type { DecisionStyle } from "../core/decision-style.ts";
+import type { TaskRunState } from "../core/task-types.ts";
 import { ConfigStore } from "../infra/config-store.ts";
 
 // ---------------------------------------------------------------------------
@@ -219,6 +221,18 @@ export class SessionRuntime {
   toolRendererEngaged = false;
   /** Instance-level cache key for component width caches (bumped on change). */
   cardRevision = 0;
+  // -- Feature-line session-scoped fields (sync-v2 §4.9) ---------------------
+  /**
+   * Task-run state consumed by the task tools; `null` = no active task run.
+   * Cleared on the session lifecycle events via `resetFeatureFields()`.
+   */
+  taskRun: TaskRunState | null = null;
+  /**
+   * Decision style captured by the first-ask flow; `null` = the ask has not
+   * happened yet. Cleared on the session lifecycle events via
+   * `resetFeatureFields()`.
+   */
+  decisionStyle: DecisionStyle | null = null;
 
   readonly configStore: ConfigStore;
 
@@ -256,6 +270,18 @@ export class SessionRuntime {
     this.queuedInputsInChain = 0;
     this.finalReview = false;
     this.toolRendererEngaged = false;
+  }
+
+  /**
+   * Clear the feature-line session-scoped fields (`taskRun` /
+   * `decisionStyle`). Called from the same session lifecycle events as
+   * `resetRunTracking()` (`session_start` / `session_tree` /
+   * `session_shutdown`); kept separate so the compatibility line's
+   * run-tracking reset keeps its own semantics.
+   */
+  resetFeatureFields(): void {
+    this.taskRun = null;
+    this.decisionStyle = null;
   }
 
   // -------------------------------------------------------------------------
