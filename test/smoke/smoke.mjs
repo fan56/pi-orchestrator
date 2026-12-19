@@ -129,14 +129,14 @@ registerHooks({
 // ---------------------------------------------------------------------------
 // Result reporting
 // ---------------------------------------------------------------------------
-const checks = [];
-function expect(label, ok, detail = "") {
+export const checks = [];
+export function expect(label, ok, detail = "") {
   const passed = Boolean(ok);
   checks.push({ label, ok: passed, detail });
   process.stdout.write(`${passed ? "PASS" : "FAIL"}  ${label}${detail ? `  [${detail}]` : ""}\n`);
   return passed;
 }
-function section(title) {
+export function section(title) {
   process.stdout.write(`\n=== ${title} ===\n`);
 }
 
@@ -164,7 +164,7 @@ function pickSmokeModel(modelRuntime, provider, preferredIds) {
 }
 
 /** Build a valid orchestrator config from two concrete physical models. */
-function makeOrchestratorConfig(plannerModel, executorModel) {
+export function makeOrchestratorConfig(plannerModel, executorModel) {
   return {
     version: 1,
     enabled: true,
@@ -180,7 +180,7 @@ function makeOrchestratorConfig(plannerModel, executorModel) {
 
 const SMOKE_PLAN = "# WP16 smoke task\n\n## Goal\nCreate one file in the temp repository.\n\n## Steps\n1. Write the output file.\n\n## Verification\n1. Confirm the file exists.";
 
-function makeAgentDir(prefix, config) {
+export function makeAgentDir(prefix, config) {
   const dir = mkdtempSync(join(ROOT, `${prefix}-`));
   if (config !== undefined) {
     writeFileSync(join(dir, "pi-orchestrator.json"), `${JSON.stringify(config, null, 2)}\n`);
@@ -329,7 +329,7 @@ function rpcRun(agentDir, extraExtensions) {
 function realDurableSessionsDir() {
   return join(homedir(), ".pi", "agent", "experimental", "durable-tui-sessions");
 }
-function listRealDurableSessions() {
+export function listRealDurableSessions() {
   try {
     return readdirSync(realDurableSessionsDir()).sort();
   } catch {
@@ -1389,7 +1389,13 @@ async function main() {
   process.exit(failed.length === 0 ? 0 : 1);
 }
 
-main().catch((error) => {
-  process.stdout.write(`SMOKE HARNESS ERROR: ${error?.stack ?? String(error)}\n`);
-  process.exit(1);
-});
+// Run the proof suite only when executed directly (node test/smoke/smoke.mjs);
+// imported as a module (durable-e2e.mjs reuses the helpers) nothing runs.
+const DIRECT_RUN =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (DIRECT_RUN) {
+  main().catch((error) => {
+    process.stdout.write(`SMOKE HARNESS ERROR: ${error?.stack ?? String(error)}\n`);
+    process.exit(1);
+  });
+}

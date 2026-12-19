@@ -37,7 +37,8 @@
     "test:integration": "node --import ./test/register-host-loader.mjs --test test/integration/*.test.ts",
     "test": "npm run test:unit && npm run test:integration",
     "smoke": "SMOKE_ONLY=A,B,review,ask,guard,config node test/smoke/smoke.mjs",
-    "smoke:pty": "SMOKE_ONLY=C node test/smoke/smoke.mjs"
+    "smoke:pty": "SMOKE_ONLY=C node test/smoke/smoke.mjs",
+    "smoke:durable": "node test/smoke/durable-e2e.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
