@@ -71,6 +71,7 @@ import {
 import type { ToolInfoLike } from "./tool-visibility.ts";
 import type { DecisionCaller } from "../core/decision/caller.ts";
 import type { DecisionLog } from "../core/decision/log.ts";
+import { isDurableHost } from "./continuation-budget.ts";
 import type { SessionRuntime } from "./session-runtime.ts";
 
 // ---------------------------------------------------------------------------
@@ -371,6 +372,34 @@ function capDedupIndex(index: Set<string>): void {
     index.delete(value);
     excess -= 1;
   }
+}
+
+/**
+ * C-06 shared Executor Guardrail decision (design §3.2): one pure function
+ * behind both boundary paths — the `turn_end` block on stable hosts and the
+ * `agent_before_settle` executor branch (durable primary path, stable
+ * fallback). Returns which limit tripped, or `null` when none did.
+ * `executorStepCap === 0` means "no step cap" (the `cap > 0` guard below).
+ */
+function executorGuardrail(
+  state: { readonly consecutiveFailures: number; readonly executorSteps: number },
+  config: { readonly toolFailThreshold: number; readonly executorStepCap: number },
+): "tool-failures" | "progress" | null {
+  if (state.consecutiveFailures >= config.toolFailThreshold) return "tool-failures";
+  if (config.executorStepCap > 0 && state.executorSteps >= config.executorStepCap) {
+    return "progress";
+  }
+  return null;
+}
+
+/**
+ * C-06 short-circuit: whether the `turn_end` boundary still owns the
+ * Guardrail decision. Durable hosts discard `turn_end` return values and
+ * never persist their drafts, so there `turn_end` must stage nothing and
+ * return nothing — the settle boundary is the only effective Guardrail path.
+ */
+function guardrailAtTurnEnd(durableHost: boolean): boolean {
+  return !durableHost;
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,7 +1218,9 @@ export function registerOrchestratorHooks(
 
     // P0-4 scheme A: a streaming `/orchestrator off` lands on this boundary,
     // then the rest of the step finishes under the physical model naturally
-    // (no `continue: true` is returned).
+    // (no `continue: true` is returned). C-06: durable never persists turn_end
+    // drafts, so there the off entry is appended DIRECTLY and nothing is
+    // returned; stable keeps the 0.2.1 draft return byte-for-byte.
     if (runtime.pendingOff) {
       runtime.pendingOff = false;
       runtime.finalReview = false;
@@ -1202,21 +1233,36 @@ export function registerOrchestratorHooks(
         phase: state.phase,
         phaseSteps: state.turnSteps,
       });
+      if (isDurableHost(process.env)) {
+        // R5: durable's appendRole is a synchronous in-memory append whose
+        // persistence is fire-and-forget, so it must come first and nothing
+        // that can throw may precede it.
+        appendRole(ctx, offData);
+        runtime.setHiddenThinkingActive(ctx.ui, false);
+        await callbacks.switchToPhysicalFallback(ctx);
+        return undefined;
+      }
       runtime.stageBoundaryTransition({ role: null, reason: "off", plan: null, notes: null });
       runtime.setHiddenThinkingActive(ctx.ui, false);
       await callbacks.switchToPhysicalFallback(ctx);
       return { entries: [{ type: "custom", customType: ENTRY_ROLE, data: offData }] };
     }
 
+    // C-06: durable hosts discard turn_end return values entirely, so below
+    // this line nothing may stage state or return entries on durable — the
+    // Guardrail decision lives at the settle boundary there. Non-durable
+    // hosts keep the 0.2.1 Guardrail block byte-for-byte.
+    if (!guardrailAtTurnEnd(isDurableHost(process.env))) return undefined;
+
     if (event.outcome !== "completed") return undefined;
     // P0-3: never judge the Guardrail by the live `state.role`.
     if (runtime.stepRole !== "executor") return undefined;
 
-    const byFailures = state.consecutiveFailures >= config.toolFailThreshold;
-    const bySteps = state.executorSteps >= config.executorStepCap;
-    if (!byFailures && !bySteps) return undefined;
+    const guardrail = executorGuardrail(state, config);
+    if (guardrail === null) return undefined;
 
-    const reason: OrchestratorReason = byFailures ? "tool-failures" : "progress";
+    const byFailures = guardrail === "tool-failures";
+    const reason: OrchestratorReason = guardrail;
     const roleEntry: Partial<Omit<RoleEntryData, "v" | "role" | "reason">> = {
       plan: state.plan,
       notes: null,
@@ -1269,13 +1315,21 @@ export function registerOrchestratorHooks(
         // Planner sends the work back. A normal Executor -> Review transition
         // keeps the current round.
         const reviewRound = state.reviewRound;
+        // C-06 shared Guardrail decision (design §3.2): on stable hosts
+        // `turn_end` already handed back when a limit tripped (the role would
+        // be planner here), so settling as executor means no limit fired and
+        // this is the review path — while on durable, which drops turn_end
+        // return values, this is the ONLY Guardrail path. Same entry /
+        // notice / continue shape for all three reasons.
+        const guardrail = executorGuardrail(state, config);
+        const reason: OrchestratorReason = guardrail ?? "review";
         // Decision layer: pre-screen the executor's report fire-and-forget; the
         // hint lands in runtime.decisionReviewHint for the planner's review
         // prompt (rendered on the next step).
         prefetchReviewHint(state.lastStepText, state.plan);
         runtime.stageBoundaryTransition({
           role: "planner",
-          reason: "review",
+          reason,
           plan: state.plan,
           notes: null,
           reviewRound,
@@ -1286,6 +1340,18 @@ export function registerOrchestratorHooks(
         // is counted here and spent by C-07.
         runtime.ownContinuationPending = true;
         runtime.chainContinues += 1;
+        const noticeDetails: OrchestratorNoticeDetails =
+          guardrail === "tool-failures"
+            ? { v: 1, kind: "tool-failures", failures: state.consecutiveFailures, reviewRound }
+            : guardrail === "progress"
+              ? { v: 1, kind: "progress", steps: state.executorSteps, reviewRound }
+              : { v: 1, kind: "review", reviewRound };
+        const noticeContent =
+          guardrail === "tool-failures"
+            ? NOTICES.toolFailures(state.consecutiveFailures)
+            : guardrail === "progress"
+              ? NOTICES.progress(state.executorSteps)
+              : NOTICES.review;
         return {
           entries: [
             {
@@ -1293,7 +1359,7 @@ export function registerOrchestratorHooks(
               customType: ENTRY_ROLE,
               data: roleData(
                 "planner",
-                "review",
+                reason,
                 {
                   plan: state.plan,
                   notes: null,
@@ -1305,7 +1371,7 @@ export function registerOrchestratorHooks(
                 }
               ),
             },
-            hiddenNotice(NOTICES.review, { v: 1, kind: "review", reviewRound }),
+            hiddenNotice(noticeContent, noticeDetails),
           ],
           continue: true,
         };
