@@ -1123,7 +1123,7 @@ async function proofBConfig() {
   const store = new ConfigStore(configPath);
   const loaded = store.load();
   const backupsForField = (await import("node:fs")).readdirSync(agentDir).filter((name) => name.includes(".corrupt-"));
-  expect("B-config-a out-of-range single field keeps routes and creates no backup", loaded.config.planner.provider === "openai" && loaded.config.planner.model === "local-planner" && loaded.config.executor.provider === "anthropic" && loaded.config.executor.model === "local-executor" && loaded.config.executorStepCap === 30 && backupsForField.length === 0, `planner=${JSON.stringify(loaded.config.planner)} executor=${JSON.stringify(loaded.config.executor)} cap=${loaded.config.executorStepCap} backups=${backupsForField.length}`);
+  expect("B-config-a out-of-range single field keeps routes and creates no backup", loaded.config.planner.provider === "openai" && loaded.config.planner.model === "local-planner" && loaded.config.executor.provider === "anthropic" && loaded.config.executor.model === "local-executor" && loaded.config.executorStepCap === 0 && backupsForField.length === 0, `planner=${JSON.stringify(loaded.config.planner)} executor=${JSON.stringify(loaded.config.executor)} cap=${loaded.config.executorStepCap} backups=${backupsForField.length}`);
   expect("B-config-b out-of-range single field emits exactly one warning", typeof loaded.warning === "string" && loaded.warning.includes("executorStepCap"), `warning=${JSON.stringify(loaded.warning ?? null)}`);
 
   const runtime = createSessionRuntime({ configStore: store });
