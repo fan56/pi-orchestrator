@@ -598,8 +598,9 @@ export function registerOrchestratorHooks(
    * failure threshold, review rounds) so the static section stays
    * byte-identical for the whole session. Evaluated AFTER the compat-line
    * `ensureRunStarted` call in `context_with_system`, so queued-input runs
-   * see the folded state. Fields owned by later packages keep their neutral
-   * value with a TODO(WP-14a) marker.
+   * see the folded state. Fields a package chose not to render (the
+   * Executor's task list / execution order — review R1) keep their neutral
+   * value; see the comment in the executor branch below.
    */
   function tailNotice(
     ctx: ExtensionContext,
@@ -637,10 +638,12 @@ export function registerOrchestratorHooks(
         ...(styleText !== "" ? { decisionStyleText: styleText } : {}),
         ...(extraTools.length > 0 ? { extraTools } : {}),
         ...(taskResults.length > 0 ? { taskResults } : {}),
-        // One-shot decision-layer hints ride the tail (WP-13a); their
-        // consume-once semantics are deliberate (A2) — they never persist
-        // across requests. The per-phase persistent fields above carry
-        // everything §4.2 allows into the tail.
+        // Decision-layer hints ride the tail (WP-13a). They are
+        // phase-persistent slots (design §4.2): they render on every request
+        // of the phase that owns them and are reset only by the next
+        // classifyUserTurn / prefetchReviewHint cycle, so the tail stays
+        // byte-stable within a phase. The per-phase persistent fields above
+        // carry everything §4.2 allows into the tail.
         ...(hints.decisionText !== null && hints.decisionText !== ""
           ? { decisionText: hints.decisionText }
           : {}),
@@ -654,7 +657,12 @@ export function registerOrchestratorHooks(
       resume: runtime.resumePending,
       stepCap: config.executorStepCap,
       toolFailThreshold: config.toolFailThreshold,
-      // TODO(WP-14a): task graph + execution order from the handed-off plan.
+      // No task list / execution order here by decision (review R1): the
+      // task graph reaches the Executor through the handoff's hidden notice
+      // and the plan body in context, not through this per-request tail.
+      // `TaskRecord` carries execution state only (no instruction/verify), so
+      // the plan's task specs cannot be reconstructed from `runtime.taskRun`;
+      // the cross-compact fidelity gap this leaves is recorded in ADR-0009.
     });
   }
 
@@ -880,26 +888,41 @@ export function registerOrchestratorHooks(
     runtime.userTurnInRun = true;
     runtime.finalReview = false;
     lateInputDuringFinalReview = false;
+    // The `user` entry below resets the plan to null, so the previous run's
+    // task ledger can never belong to the new turn — clear it unconditionally.
+    // This closes the S-1 leftovers: a task run abandoned by an executor
+    // Stop, a prepare failure (F-3) or a model-changed would otherwise ride
+    // into the next review's `<task_results>` (done and off remain the other
+    // clears; a fresh handoff opens a new run).
+    runtime.taskRun = null;
+    // An interrupted Executor is encoded through `prev: "executor"` on the
+    // new entry; prompts.ts `isInterrupted()` reads exactly that invariant.
+    // classifyUserTurn below only writes the decision hint slots, so this
+    // read stays valid for both the marker guard and the seal below.
+    const state = runtime.getState();
     // WP-14a (behavior 2): consume the abort-resume marker. A planner-review
     // Stop writes its `done(aborted)` entry FIRST (see above); an executor
     // marker is dropped — the `user` entry itself produces the interrupted
     // invariant (prev executor + user reason, plan dropped). Either way the
-    // marker cannot survive into the new turn.
+    // marker cannot survive into the new turn. S-2: the deferred banner is
+    // only written when the folded state still IS a planner review; a
+    // model-changed / re-activation in between leaves a plan-less planner
+    // state, and writing `done(aborted)` there would fabricate a completion
+    // banner for a plan that no longer exists — the marker is just dropped.
     if (runtime.pendingAbortResume !== null) {
-      if (runtime.pendingAbortResume.kind === "planner-review") {
+      if (
+        runtime.pendingAbortResume.kind === "planner-review" &&
+        state.role === "planner" &&
+        state.plan !== null &&
+        state.reason !== "done"
+      ) {
         writeAbortResumeDone(ctx);
-        // A done closes the round's task ledger (done and off are the only
-        // clears; the review/resume path above deliberately keeps it open).
-        runtime.taskRun = null;
       }
       runtime.pendingAbortResume = null;
     }
     // Decision layer: classify + goal-check the incoming turn. Fire-and-
     // forget — the loop's timing never depends on the decision model.
     classifyUserTurn(prompt);
-    // An interrupted Executor is encoded through `prev: "executor"` on the
-    // new entry; prompts.ts `isInterrupted()` reads exactly that invariant.
-    const state = runtime.getState();
     if (state.plan === null && state.activeCard !== null && state.activeCard.kind === "phase" && !state.activeCard.closed) {
       // P2-7: `/orchestrator on` + first user message would otherwise seal
       // a brand-new, completely empty `activate` card before opening the
@@ -1053,6 +1076,11 @@ export function registerOrchestratorHooks(
     const previous = event.previousModel;
     const wasVirtual = previous !== undefined && callbacks.isVirtualModel(previous);
     if (wasVirtual && state.role !== null) {
+      // Orchestration exits here: the ledger no longer belongs to any plan
+      // and a staged Stop-recovery marker would fabricate a banner after a
+      // later re-activation (S-1 / S-2).
+      runtime.taskRun = null;
+      runtime.pendingAbortResume = null;
       appendRole(
         ctx,
         roleData(null, "model-changed", {
@@ -1138,6 +1166,11 @@ export function registerOrchestratorHooks(
           : true;
         if (!ok) return undefined;
         const config = runtime.getEffectiveConfig(ctx.cwd);
+        // S-2: a fresh activation must not inherit a staged Stop-recovery
+        // marker — the folded state after `activate` is a plan-less planner,
+        // and the consumer guard would drop the banner anyway; clearing here
+        // makes the intent explicit.
+        runtime.pendingAbortResume = null;
         appendRole(
           ctx,
           roleData("planner", "activate", {
@@ -1330,32 +1363,31 @@ export function registerOrchestratorHooks(
       extensionSourcePath: runtime.extensionSourcePath,
       role: state.role,
     });
-    // Decision-layer hints (fail-open, A2 oldfox): a slot is consumed ONLY
-    // when its render condition holds in THIS request. A hint that arrives
-    // late (classify slower than the planner's first request) would
-    // otherwise be read and silently dropped by an Executor-phase request.
-    // Un-consumed hints stay parked and expire at the next turn boundary
-    // (classifyUserTurn / prefetchReviewHint null them before re-firing), so
-    // a stale hint can never leak into a later, unrelated prompt. WP-13a:
-    // the consumed hint rides the tail `<orchestrator-state>` notice (never
-    // the static section); WP-14a replaces the one-off slots with persistent
-    // per-phase decision text.
+    // Decision-layer hints (fail-open): the slots are PHASE-PERSISTENT
+    // fields (design §4.2 — the one-shot "read then clear" tail fields are an
+    // explicitly rejected alternative), so reading them here does NOT clear
+    // them. `decisionReviewHint` renders on every review-phase request until
+    // the next `prefetchReviewHint` cycle, `decisionClassifyNotice` /
+    // `decisionGoalHint` on every planner first-pass request until the next
+    // `classifyUserTurn` — each of those nulls the slots before re-firing, so
+    // a stale hint can never leak into a later, unrelated turn. An
+    // Executor-phase request reads neither slot, so a hint parked during the
+    // first pass still reaches the review phase instead of being silently
+    // dropped. WP-13a: the hint rides the tail `<orchestrator-state>` notice
+    // (never the static section).
     const plannerPlanning = state.role === "planner" && state.plan === null;
     const plannerReviewing = state.role === "planner" && state.plan !== null;
     let decisionText: string | null = null;
     if (plannerReviewing && runtime.decisionReviewHint !== null) {
       decisionText = runtime.decisionReviewHint;
-      runtime.decisionReviewHint = null;
     }
     if (plannerPlanning) {
       if (runtime.decisionClassifyNotice !== null) {
         decisionText = runtime.decisionClassifyNotice;
-        runtime.decisionClassifyNotice = null;
       }
       if (runtime.decisionGoalHint !== null) {
         decisionText =
           decisionText === null ? runtime.decisionGoalHint : `${decisionText}\n${runtime.decisionGoalHint}`;
-        runtime.decisionGoalHint = null;
       }
     }
     // WP-13a: the system-prompt section is the byte-invariant static prompt;
@@ -1610,28 +1642,40 @@ export function registerOrchestratorHooks(
       // WP-13b (M8): unified off landing — clear every session-scoped field
       // on both hosts (durable direct write and stable draft return).
       runtime.resetSessionScopedState();
-      const offData = roleData(null, "off", {
-        plan: null,
-        notes: null,
-        reviewRound: state.reviewRound,
-        prev: state.role,
-        selection: state.selection,
-        phase: state.phase,
-        phaseSteps: state.turnSteps,
-      });
+      // C-1: match the other three off landings — an off entry is written
+      // only for an ACTIVE session. An inactive run still completes the off
+      // (cleanup above, hidden-thinking sync, physical fallback) but writes
+      // no `prev: null` off entry.
+      const offData =
+        state.role !== null
+          ? roleData(null, "off", {
+              plan: null,
+              notes: null,
+              reviewRound: state.reviewRound,
+              prev: state.role,
+              selection: state.selection,
+              phase: state.phase,
+              phaseSteps: state.turnSteps,
+            })
+          : null;
       if (isDurableHost(process.env)) {
         // R5: durable's appendRole is a synchronous in-memory append whose
         // persistence is fire-and-forget, so it must come first and nothing
         // that can throw may precede it.
-        appendRole(ctx, offData);
+        if (offData !== null) appendRole(ctx, offData);
         runtime.setHiddenThinkingActive(ctx.ui, false);
         await callbacks.switchToPhysicalFallback(ctx);
         return undefined;
       }
-      runtime.stageBoundaryTransition({ role: null, reason: "off", plan: null, notes: null });
+      if (offData !== null) {
+        runtime.stageBoundaryTransition({ role: null, reason: "off", plan: null, notes: null });
+        runtime.setHiddenThinkingActive(ctx.ui, false);
+        await callbacks.switchToPhysicalFallback(ctx);
+        return { entries: [{ type: "custom", customType: ENTRY_ROLE, data: offData }] };
+      }
       runtime.setHiddenThinkingActive(ctx.ui, false);
       await callbacks.switchToPhysicalFallback(ctx);
-      return { entries: [{ type: "custom", customType: ENTRY_ROLE, data: offData }] };
+      return undefined;
     }
 
     // C-06: durable hosts discard turn_end return values entirely, so below
@@ -2026,6 +2070,9 @@ export function registerOrchestratorHooks(
       runtime.userTurnInRun = false;
       runtime.finalReview = false;
       lateInputDuringFinalReview = false;
+      // S-1: no `agent_settled` follows a prepare failure, so the ledger of
+      // a run whose chain just died would otherwise outlive its plan.
+      runtime.taskRun = null;
     }
     runtime.segmentAnnounced = false;
     runtime.stepRole = null;

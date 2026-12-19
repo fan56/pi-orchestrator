@@ -193,3 +193,45 @@ test("without configured extras the tail carries no extra line", async () => {
     harness.dispose();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Phase-persistent decision hint slots (review B-2, design §4.2)
+// ---------------------------------------------------------------------------
+
+test("decision hint slots persist within their phase: consecutive requests render byte-identical tails and the slots stay parked", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness);
+    await harness.dispatchBeforeAgentStart("user", "plan the thing");
+
+    // Planner first pass: park both decision slots, as if the async
+    // classify/goal calls had resolved after the phase's first request.
+    runtime.decisionClassifyNotice = "Decision layer classified this message: choice.";
+    runtime.decisionGoalHint = "Decision layer goal check: matches the session goal.";
+
+    const first = await tailStateOf(harness);
+    assert.ok(first.includes("Decision layer classified this message"));
+    assert.ok(first.includes("Decision layer goal check"));
+    // B-2: the same-phase follow-up request renders the SAME bytes — reading
+    // the slots must not clear them (the one-shot consume was the rejected
+    // alternative).
+    const second = await tailStateOf(harness);
+    assert.equal(second, first, "two same-phase tails must be byte-identical");
+    assert.equal(runtime.decisionClassifyNotice, "Decision layer classified this message: choice.");
+    assert.equal(runtime.decisionGoalHint, "Decision layer goal check: matches the session goal.");
+
+    // Review phase: the parked review hint persists across review requests
+    // until the next prefetchReviewHint cycle resets it.
+    await driveToReview(harness);
+    runtime.decisionReviewHint = "Decision layer reviewed the executor's report: send back.";
+    const reviewFirst = await tailStateOf(harness);
+    assert.ok(reviewFirst.includes("Decision layer reviewed the executor's report"));
+    assert.equal(await tailStateOf(harness), reviewFirst, "two same-phase review tails must be byte-identical");
+    assert.equal(
+      runtime.decisionReviewHint,
+      "Decision layer reviewed the executor's report: send back.",
+    );
+  } finally {
+    harness.dispose();
+  }
+});

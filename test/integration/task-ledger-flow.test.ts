@@ -40,7 +40,7 @@ import { ConfigStore } from "../../src/infra/config-store.ts";
 import { createHandoffTool } from "../../src/tools/handoff.ts";
 import { createTaskUpdateTool } from "../../src/tools/task-update.ts";
 import { registerLoadTimeTools } from "../../src/tools/registry.ts";
-import { createMockPiHarness, type MockPiHarness } from "./harness.ts";
+import { createMockPiHarness, type MockModel, type MockPiHarness } from "./harness.ts";
 import { tailStateOf } from "./tail-state-helpers.ts";
 
 // Plan artifacts resolve PI_CODING_AGENT_DIR at call time; point it at a
@@ -424,6 +424,71 @@ test("a done boundary clears the task run", async () => {
 
     const tail = await tailStateOf(harness);
     assert.ok(!tail.includes("<task_results>"), "no ledger after done");
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// taskRun leftovers (review S-1): an abandoned run must not ride into the
+// next review's <task_results>
+// ---------------------------------------------------------------------------
+
+test("an executor Stop followed by a new user turn clears the abandoned task run; the next review tail carries no stale ledger", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    const tasks = [task("task-a", [], ["src/a/**"]), task("task-b", ["task-a"], ["src/b/**"])];
+    await handOffTasks(harness, tasks);
+    assert.ok(runtime.taskRun !== null, "the handoff opens the task run");
+
+    // Stop mid-Executor, then the user opens a new turn.
+    await harness.dispatchAgentSettled(true);
+    await harness.dispatchBeforeAgentStart("user", "drop it and plan something else");
+    assert.equal(runtime.taskRun, null, "the new user turn clears the abandoned run");
+    assert.equal(runtime.pendingAbortResume, null, "the executor marker is dropped");
+
+    // The new plan hands off WITHOUT tasks: no fresh run opens, and the
+    // review tail must not render the abandoned graph.
+    const result = await executeHandoff(harness, { plan: PLAN });
+    assert.notEqual(result.isError, true);
+    assert.equal(runtime.taskRun, null);
+    await settleIntoReview(harness);
+    const tail = await tailStateOf(harness);
+    assert.ok(
+      !tail.includes("<task_results>"),
+      "no abandoned task graph rides into the review tail",
+    );
+    assert.ok(!tail.includes("task-a"), "the old task ids are gone from the tail");
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("switching to a physical model during the review clears the settled task run (model-changed)", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    const tasks = [task("task-a", [], ["src/a/**"]), task("task-b", ["task-a"], ["src/b/**"])];
+    await handOffTasks(harness, tasks);
+    await settleIntoReview(harness);
+    assert.ok(runtime.taskRun !== null, "the review keeps the settled ledger open");
+
+    const physical: MockModel = {
+      provider: "phys-prov",
+      id: "phys-model-1",
+      name: "Physical Model",
+      api: "openai-completions",
+      contextWindow: 100_000,
+      maxTokens: 4_096,
+      thinking: false,
+      hasAuth: true,
+      virtual: false,
+    };
+    harness.registerModel(physical);
+    await harness.dispatchModelSelect(physical, harness.currentModelModel, "set");
+
+    assert.equal(runtime.taskRun, null, "model-changed drops the ledger of the exited plan");
+    assert.equal(runtime.pendingAbortResume, null, "no Stop-recovery marker survives the exit");
+    assert.equal(runtime.getState().role, null);
   } finally {
     harness.dispose();
   }

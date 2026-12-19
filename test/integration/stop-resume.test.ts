@@ -29,7 +29,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { MockSessionEntry } from "./harness.ts";
+import type { MockModel, MockSessionEntry } from "./harness.ts";
 import { createMockPiHarness, type MockPiHarness } from "./harness.ts";
 import { isVirtualModel, registerInitialVirtualModel } from "../../src/runtime/virtual-model.ts";
 import { registerOrchestratorCommands } from "../../src/runtime/commands.ts";
@@ -367,6 +367,111 @@ test("an immediate off clears a staged resume marker", async () => {
     await harness.dispatchBeforeAgentStart("user", "fresh start");
     assert.equal(roleEntries(harness, "done").length, 0);
     assert.equal(entryData(roleEntries(harness).at(-1)).reason, "user");
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S-2: a staged marker must not fabricate done(aborted) after a model
+// switch away and back
+// ---------------------------------------------------------------------------
+
+test("Stop during review, a physical switch and re-activation, then a user turn: no done(aborted) banner is fabricated", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await driveToReview(harness);
+    await harness.dispatchAgentSettled(true); // Stop mid-review
+    assert.deepEqual(runtime.pendingAbortResume, { kind: "planner-review" });
+
+    // Switch to a physical model (model-changed), then back to the virtual
+    // one (activate).
+    const physical: MockModel = {
+      provider: "phys-prov",
+      id: "phys-model-1",
+      name: "Physical Model",
+      api: "openai-completions",
+      contextWindow: 100_000,
+      maxTokens: 4_096,
+      thinking: false,
+      hasAuth: true,
+      virtual: false,
+    };
+    harness.registerModel(physical);
+    await harness.dispatchModelSelect(physical, harness.currentModelModel, "set");
+    assert.equal(runtime.pendingAbortResume, null, "model-changed clears the staged marker");
+    const virtual = harness.findModel("orchestrator", "orchestrator");
+    assert.ok(virtual !== undefined);
+    await harness.dispatchModelSelect(virtual, harness.currentModelModel, "set");
+
+    // The next user turn must not fabricate the deferred banner.
+    await harness.dispatchBeforeAgentStart("user", "continue from here");
+    assert.equal(
+      roleEntries(harness, "done").length,
+      0,
+      "a plan-less planner state must not produce a done(aborted) banner",
+    );
+    assert.equal(entryData(roleEntries(harness).at(-1)).reason, "user");
+    assert.equal(runtime.pendingAbortResume, null);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("a staged planner-review marker meeting a plan-less planner state is dropped without a done entry (consumer guard)", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    // Re-activated session: role planner, plan null (no review in flight).
+    await activate(harness);
+    // Simulate a marker that survived into this state (any non-user path
+    // that re-activated without clearing it).
+    runtime.pendingAbortResume = { kind: "planner-review" };
+
+    await harness.dispatchBeforeAgentStart("user", "fresh question");
+
+    assert.equal(
+      roleEntries(harness, "done").length,
+      0,
+      "the consumer guard drops the marker: no done(aborted) entry",
+    );
+    assert.equal(entryData(roleEntries(harness).at(-1)).reason, "user");
+    assert.equal(runtime.pendingAbortResume, null, "the marker is consumed either way");
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// C-1: an off landing for an INACTIVE session writes no off entry
+// ---------------------------------------------------------------------------
+
+test("an off during an inactive session's streaming run lands without writing an off entry", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    // No activation: role stays null. A running segment (agent_start
+    // compensation only) makes `/orchestrator off` take the streaming path.
+    await harness.startRunWithoutBeforeAgentStart();
+    assert.equal(runtime.isRunning, true);
+    assert.equal(runtime.getState().role, null);
+
+    await harness.runCommand("orchestrator", "off");
+    assert.ok(
+      harness.notifications.some((notice) => /after the current step/.test(notice.message)),
+      "the streaming pendingOff path is taken",
+    );
+
+    const boundary = await harness.dispatchTurnEnd({ outcome: "completed", turnIndex: 0 });
+    assert.equal(runtime.pendingOff, false, "the off is landed");
+    assert.equal(runtime.getState().role, null);
+    assert.equal(runtime.taskRun, null, "the session-scoped cleanup still runs");
+    const offEntries = harness.getBranch().filter(
+      (entry) =>
+        entry.customType === ENTRY_ROLE &&
+        (entry.data as { reason?: string } | undefined)?.reason === "off",
+    );
+    assert.equal(offEntries.length, 0, "no prev:null off entry for an inactive session");
+    assert.equal(boundary.entries.length, 0, "the boundary returns no entries");
+    assert.equal(boundary.continue, false);
   } finally {
     harness.dispose();
   }
