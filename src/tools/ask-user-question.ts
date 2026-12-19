@@ -11,6 +11,9 @@
  * `runtime.recordAskBatch()`. Cancellation carries `details.cancelled === true`
  * so P1-3 `isExecutorFailure` exempts it from the failure counter.
  *
+ * WP-11 additionally exports `askUserQuestions()`, a reusable helper that lets
+ * extension code (not the model) ask the user through the same UI paths.
+ *
  * All copy is English (Batch 1 rule).
  */
 
@@ -252,4 +255,90 @@ export function createAskUserQuestionTool(runtime: AskUserQuestionRuntime) {
       };
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// WP-11 helper: ask the user from extension code, outside the tool surface.
+// ---------------------------------------------------------------------------
+
+/** One folded answer: the chosen option labels plus the `Other...` free text. */
+export interface AskHelperAnswer {
+  readonly selected: readonly string[];
+  readonly custom: string;
+}
+
+export interface AskHelperResult {
+  readonly status: "answered" | "cancelled" | "unavailable" | "timeout";
+  /** Answers keyed by the model-supplied question id. */
+  readonly answers: Readonly<Record<string, AskHelperAnswer>>;
+}
+
+export interface AskHelperOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+/** Fold an overlay result onto the helper's id-keyed answer map. */
+function foldHelperAnswers(
+  questions: readonly NormalizedQuestion[],
+  result: AskOverlayResult,
+): AskHelperResult {
+  if (result.cancelled) return { status: "cancelled", answers: {} };
+  const answers: Record<string, AskHelperAnswer> = {};
+  for (const answer of rekeyAnswers(questions, result).answers) {
+    answers[answer.id] = { selected: answer.selected, custom: answer.custom };
+  }
+  return { status: "answered", answers };
+}
+
+/**
+ * Ask the user `questions` from extension code (WP-11) through the same
+ * overlay / select degradation paths as the `ask_user_question` tool.
+ *
+ * Multi-select answers fold into `{ selected, custom }`; an already-aborted
+ * `signal` yields `"cancelled"`; `!ctx.hasUI` yields `"unavailable"` without
+ * blocking; a `timeoutMs` deadline that elapses first yields `"timeout"`.
+ * `createAskUserQuestionTool` keeps its signature and behavior unchanged.
+ */
+export async function askUserQuestions(
+  ctx: ExtensionToolContext,
+  questions: readonly unknown[],
+  options: AskHelperOptions = {},
+): Promise<AskHelperResult> {
+  // Tier 1: no dialog-capable UI (print / json) -- never block the caller.
+  if (!ctx.hasUI) return { status: "unavailable", answers: {} };
+  const signal = options.signal;
+  if (signal?.aborted) return { status: "cancelled", answers: {} };
+
+  const normalized = normalizeQuestions(questions);
+  let pending: Promise<AskOverlayResult>;
+  if (ctx.mode === "rpc") {
+    pending = collectViaSelect(ctx.ui, normalized, signal);
+  } else {
+    pending = runAskOverlay(ctx.ui, normalized, signal)
+      .catch(() => undefined)
+      .then((overlay) =>
+        overlay === undefined || overlay === null || typeof overlay.cancelled !== "boolean"
+          ? collectViaSelect(ctx.ui, normalized, signal)
+          : overlay,
+      );
+  }
+  // Swallow a late rejection when the timeout already won the race below.
+  pending.catch(() => {});
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline: Promise<"timeout"> | undefined = options.timeoutMs === undefined
+    ? undefined
+    : new Promise((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), options.timeoutMs);
+      });
+
+  try {
+    const outcome = deadline === undefined ? await pending : await Promise.race([pending, deadline]);
+    return outcome === "timeout"
+      ? { status: "timeout", answers: {} }
+      : foldHelperAnswers(normalized, outcome);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

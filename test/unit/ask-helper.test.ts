@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+
+import { askUserQuestions } from "../../src/tools/ask-user-question.ts";
+import type { AskOverlayResult } from "../../src/tui/ask-overlay.ts";
+
+/**
+ * WP-11 unit tests for the `askUserQuestions` helper. The TUI panel
+ * (`runAskOverlay`) is driven through a stub `ui.custom` that resolves with a
+ * scripted `AskOverlayResult`, so no real overlay or keyboard input is needed.
+ */
+
+const QUESTIONS = [
+  {
+    id: "style",
+    question: "Which decision style should I use?",
+    multiSelect: true,
+    options: [{ label: "Ask me first" }, { label: "Decide yourself" }],
+  },
+  {
+    id: "scope",
+    question: "How wide should the change scope be?",
+    options: [{ label: "Minimal" }, { label: "Full" }],
+  },
+];
+
+interface StubHandle {
+  calls: () => number;
+}
+
+/** Build a fake tool context whose `ui.custom` resolves via `impl`. */
+function stubCtx(impl: () => Promise<AskOverlayResult>): ExtensionToolContext & StubHandle {
+  let calls = 0;
+  const ui = {
+    custom: (_factory: unknown, _options: unknown) => {
+      calls += 1;
+      return impl();
+    },
+  };
+  const ctx = { hasUI: true, mode: "tui", ui } as unknown as ExtensionToolContext & StubHandle;
+  ctx.calls = () => calls;
+  return ctx;
+}
+
+describe("askUserQuestions", () => {
+  test("folds answers (incl. multiSelect) into { selected, custom } keyed by question id", async () => {
+    const ctx = stubCtx(() =>
+      Promise.resolve({
+        cancelled: false,
+        answers: [
+          {
+            id: "1",
+            question: "Which decision style should I use?",
+            selected: ["Ask me first", "Decide yourself"],
+            custom: "",
+          },
+          { id: "2", question: "How wide should the change scope be?", selected: [], custom: "keep it small" },
+        ],
+      }),
+    );
+
+    const result = await askUserQuestions(ctx, QUESTIONS);
+
+    assert.equal(result.status, "answered");
+    assert.deepEqual(result.answers["style"], {
+      selected: ["Ask me first", "Decide yourself"],
+      custom: "",
+    });
+    assert.deepEqual(result.answers["scope"], { selected: [], custom: "keep it small" });
+    assert.deepEqual(Object.keys(result.answers), ["style", "scope"]);
+  });
+
+  test("timeoutMs that elapses first yields status timeout", async () => {
+    const ctx = stubCtx(() => new Promise<AskOverlayResult>(() => {}));
+
+    const result = await askUserQuestions(ctx, QUESTIONS, { timeoutMs: 20 });
+
+    assert.equal(result.status, "timeout");
+    assert.deepEqual(result.answers, {});
+  });
+
+  test("an already-aborted signal yields status cancelled without opening the UI", async () => {
+    const ctx = stubCtx(() => Promise.resolve({ cancelled: false, answers: [] }));
+    const controller = new AbortController();
+    controller.abort();
+
+    const result = await askUserQuestions(ctx, QUESTIONS, { signal: controller.signal });
+
+    assert.equal(result.status, "cancelled");
+    assert.deepEqual(result.answers, {});
+    assert.equal(ctx.calls(), 0);
+  });
+
+  test("!ctx.hasUI yields status unavailable without opening the UI", async () => {
+    let calls = 0;
+    const ui = {
+      custom: () => {
+        calls += 1;
+        return Promise.resolve({ cancelled: false, answers: [] });
+      },
+    };
+    const ctx = { hasUI: false, mode: "print", ui } as unknown as ExtensionToolContext;
+
+    const result = await askUserQuestions(ctx, QUESTIONS);
+
+    assert.equal(result.status, "unavailable");
+    assert.deepEqual(result.answers, {});
+    assert.equal(calls, 0);
+  });
+});
