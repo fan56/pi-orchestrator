@@ -46,9 +46,29 @@ export function toolNames(body) {
     .sort();
 }
 
-/** True when the request's system text carries the executor role prompt. */
+/**
+ * Orchestrator role selected by a recorded request body (WP-13a): the tail
+ * `<orchestrator-state role="...">` notice rides the last non-system message,
+ * so only non-system messages are scanned — the static system section merely
+ * quotes `<orchestrator-state role="executor">` as sample text and must never
+ * decide the role. Returns "planner" / "executor", or null when the request
+ * carries no tail notice (inactive or host-only request).
+ */
+export function requestRole(body) {
+  let role = null;
+  for (const message of body?.messages ?? []) {
+    if (message?.role === "system" || message?.role === "developer") continue;
+    const text = contentToText(message?.content);
+    for (const match of text.matchAll(/<orchestrator-state role="(planner|executor)"/g)) {
+      role = match[1];
+    }
+  }
+  return role;
+}
+
+/** True when the request's tail `<orchestrator-state>` notice selects the executor role. */
 export function isExecutorRequest(body) {
-  return systemText(body).includes("## Your role: EXECUTOR");
+  return requestRole(body) === "executor";
 }
 
 /**

@@ -37,6 +37,7 @@ import { resolveDurableCliEntry } from "../../scripts/host-resolver.mjs";
 import {
   createMockProvider,
   isExecutorRequest,
+  requestRole as orchestratorRequestRole,
   systemMessageCount,
   systemText,
   toolNames,
@@ -193,10 +194,12 @@ const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise,
 // C-10b queued input timing scenario helpers
 // ---------------------------------------------------------------------------
 function requestRole(body) {
-  const sys = systemText(body);
-  if (sys.includes("## Your role: EXECUTOR")) return "executor";
-  if (sys.includes("## Your role: PLANNER")) return "planner";
-  if (sys.includes("coding assistant running inside pi")) return "host-default";
+  // WP-13a: the role rides the tail `<orchestrator-state role="...">` notice
+  // on the last non-system message; the static system section never decides
+  // the role (it only quotes the tag as sample text).
+  const tailRole = orchestratorRequestRole(body);
+  if (tailRole !== null) return tailRole;
+  if (systemText(body).includes("coding assistant running inside pi")) return "host-default";
   return "unknown";
 }
 
@@ -965,8 +968,11 @@ async function main() {
     expect("D3 chain ran over real HTTP with zero extension errors", mock.requests.length >= 5 && extensionErrors.length === 0, `requests=${mock.requests.length} errors=${JSON.stringify(extensionErrors.slice(0, 2))}`);
 
     const systemCounts = mock.requests.map((record) => systemMessageCount(record.body));
-    const withRolePrompt = mock.requests.filter((record) => /## Your role: (PLANNER|EXECUTOR)/.test(systemText(record.body)));
-    expect("D4 assertion1: every request's system text carries a role prompt", withRolePrompt.length === mock.requests.length, `requests=${mock.requests.length} withRole=${withRolePrompt.length}`);
+    // WP-13a: the role prompt is a byte-invariant static system section; the
+    // per-request role rides the tail `<orchestrator-state role="...">` notice
+    // on the anchor user message instead of a system-section heading.
+    const withRolePrompt = mock.requests.filter((record) => orchestratorRequestRole(record.body) !== null);
+    expect("D4 assertion1: every request carries a tail <orchestrator-state> role notice", withRolePrompt.length === mock.requests.length, `requests=${mock.requests.length} withRole=${withRolePrompt.length}`);
     // F9 measured value (recorded, not a pass condition): system message count per request.
     process.stdout.write(
       `MEASURED F9 system message counts per request: [${systemCounts.join(", ")}] ` +

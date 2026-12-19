@@ -54,6 +54,48 @@ const REPO = resolve(import.meta.dirname, "../..");
 // Extension root, overridable when smoke-testing an installed copy.
 const EXT_DIR = process.env.PI_SMOKE_EXT_DIR || REPO;
 const PI = process.execPath;
+
+// ---------------------------------------------------------------------------
+// WP-13a tail-state role detection
+// ---------------------------------------------------------------------------
+// The system-prompt section is a byte-invariant static text
+// (`staticOrchestratorPrompt()` in src/core/prompts.ts) that merely quotes
+// `<orchestrator-state role="executor">` as sample text; the live role rides
+// the tail `<orchestrator-state role="...">` notice appended to the anchor
+// user message. Detection therefore scans NON-system messages only and takes
+// the LAST notice (the latest notice wins).
+
+const ROLE_TAG_RE = /<orchestrator-state role="(planner|executor)"/g;
+
+function messageText(message) {
+  if (typeof message?.content === "string") return message.content;
+  if (Array.isArray(message?.content)) {
+    return message.content.map((part) => (typeof part === "string" ? part : part?.text ?? "")).join("");
+  }
+  return "";
+}
+
+/** Role of the latest tail `<orchestrator-state>` notice in a message list ("planner" / "executor" / null). */
+function tailStateRole(messages) {
+  let role = null;
+  for (const message of messages ?? []) {
+    if (message?.role === "system") continue;
+    for (const match of messageText(message).matchAll(ROLE_TAG_RE)) role = match[1];
+  }
+  return role;
+}
+
+/** Text of the latest complete tail `<orchestrator-state>` notice in a message list, or "". */
+function tailStateNotice(messages) {
+  let notice = "";
+  for (const message of messages ?? []) {
+    if (message?.role === "system") continue;
+    for (const match of messageText(message).matchAll(/<orchestrator-state[\s\S]*?<\/orchestrator-state>/g)) {
+      notice = match[0];
+    }
+  }
+  return notice;
+}
 let HOST_PKG;
 let PI_ENTRY;
 try {
@@ -555,16 +597,22 @@ async function createScopedSession(prefix, options = {}) {
     const roleSection = systemMessages
       .map((message) => message.sections?.orchestrator_role)
       .find((value) => typeof value === "string" && value.length > 0) ?? "";
+    const stateNotice = tailStateNotice(context.messages);
+    const role = tailStateRole(context.messages);
     outbound.push({
       index: step,
       model: `${model.provider}/${model.id}`,
       tools: [...declared].sort(),
       roleSection,
+      role,
+      stateNotice,
     });
-    const isExecutor = roleSection.includes("## Your role: EXECUTOR");
+    const isExecutor = role === "executor";
     const script = options.scriptFactory({
       step,
       isExecutor,
+      role,
+      stateNotice,
       roleSection,
       model,
       state: driverState,
@@ -695,14 +743,18 @@ async function proofB() {
     const roleSection = systemMessages
       .map((message) => message.sections?.orchestrator_role)
       .find((value) => typeof value === "string" && value.length > 0) ?? "";
+    const stateNotice = tailStateNotice(context.messages);
+    const role = tailStateRole(context.messages);
     outbound.push({
       index: step,
       model: `${model.provider}/${model.id}`,
       tools: [...declared].sort(),
       roleSection,
+      role,
+      stateNotice,
     });
 
-    const isExecutor = roleSection.includes("## Your role: EXECUTOR");
+    const isExecutor = role === "executor";
     let script;
     if (step === 0) {
       script = { text: "Plain reply before activation." };
@@ -817,13 +869,16 @@ async function proofB() {
   await waitForIdle();
   await session.waitForIdle?.();
 
-  const plannerFirst = outbound.find((entry) => entry.roleSection.includes("## Your role: PLANNER") && entry.index > 0);
-  expect("b2 Planner first step routes to Planner physical model with role prompt and all 4 tools", Boolean(plannerFirst) && plannerFirst.model === plannerLabel && ORCH_TOOLS.every((tool) => plannerFirst.tools.includes(tool)), JSON.stringify(plannerFirst ?? {}));
+  // WP-13a: the system section must be the byte-invariant static prompt and
+  // the role must ride the tail notice, never the system section.
+  const { staticOrchestratorPrompt } = await import(pathToFileURL(join(REPO, "src/core/prompts.ts")).href);
+  const plannerFirst = outbound.find((entry) => entry.role === "planner" && entry.index > 0);
+  expect("b2 Planner first step routes to Planner physical model with static prompt + tail planner notice and all 4 tools", Boolean(plannerFirst) && plannerFirst.model === plannerLabel && plannerFirst.roleSection === staticOrchestratorPrompt() && plannerFirst.stateNotice.includes('<orchestrator-state role="planner"') && ORCH_TOOLS.every((tool) => plannerFirst.tools.includes(tool)), JSON.stringify({ ...plannerFirst, roleSection: `<${plannerFirst?.roleSection?.length} chars>` } ?? {}));
 
   if (process.env.SMOKE_DEBUG === "1") {
     process.stdout.write("DEBUG outbound steps:\n");
     for (const entry of outbound) {
-      process.stdout.write(`  #${entry.index} ${entry.model} tools=${entry.tools.join(",")} role=${entry.roleSection.includes("## Your role: EXECUTOR") ? "executor" : entry.roleSection.includes("## Your role: PLANNER") ? "planner" : "none"}\n`);
+      process.stdout.write(`  #${entry.index} ${entry.model} tools=${entry.tools.join(",")} role=${entry.role ?? "none"}\n`);
     }
     process.stdout.write("DEBUG branch entries:\n");
     for (const entry of sessionManager.getBranch()) {
@@ -855,15 +910,15 @@ async function proofB() {
   const sameReplyWrite = plannerWrites[1];
   expect("b5 concurrent [handoff, write] in one reply: handoff succeeds, same-batch write stays blocked", Boolean(handoffResult && handoffResult.isError !== true && /Handoff accepted/i.test(textOf(handoffResult)) && sameReplyWrite && resultFor(sameReplyWrite.id)?.isError === true), `handoff=${textOf(handoffResult).slice(0, 120)}`);
 
-  const executorStep = outbound.find((entry) => entry.roleSection.includes("## Your role: EXECUTOR"));
-  expect("b6a next step auto-routes to Executor physical model and hides orchestrator_handoff", Boolean(executorStep) && executorStep.model === executorLabel && !executorStep.tools.includes("orchestrator_handoff"), JSON.stringify(executorStep ?? {}));
+  const executorStep = outbound.find((entry) => entry.role === "executor");
+  expect("b6a next step auto-routes to Executor physical model via the tail executor notice and hides orchestrator_handoff", Boolean(executorStep) && executorStep.model === executorLabel && executorStep.stateNotice.includes('<orchestrator-state role="executor">') && !executorStep.tools.includes("orchestrator_handoff"), JSON.stringify({ ...executorStep, roleSection: `<${executorStep?.roleSection?.length} chars>` } ?? {}));
   expect("b6b Executor todo_write + write succeed on the real filesystem", existsSync(join(cwd, "executor-output.txt")) && readFileSync(join(cwd, "executor-output.txt"), "utf8").includes("written by the real write tool") && generatedCalls.some((call) => call.name === "todo_write" && call.role === "executor") && generatedCalls.some((call) => call.name === "write" && call.role === "executor" && resultFor(call.id)?.isError !== true) && existsSync(join(cwd, "planner-illegal.txt")) === false && existsSync(join(cwd, "planner-illegal-2.txt")) === false);
   const roleReasons = branch
     .filter((entry) => entry.type === "custom" && entry.customType === "orchestrator:role")
     .map((entry) => entry.data?.reason);
   expect("b6c Executor settle automatically returns to Planner review (continue:true)", roleReasons.includes("review"), `reasons=${JSON.stringify(roleReasons)}`);
 
-  const reviewStep = outbound.filter((entry) => entry.index > 0 && entry.roleSection.includes("## Your role: PLANNER")).at(-1);
+  const reviewStep = outbound.filter((entry) => entry.index > 0 && entry.role === "planner").at(-1);
   expect("b7 Planner review exposes orchestrator_handoff again and final branch entry is done", Boolean(reviewStep) && reviewStep.tools.includes("orchestrator_handoff") && roleReasons.at(-1) === "done", `last=${roleReasons.at(-1)}`);
 
   expect("B7b real engine reports zero extension errors", extensionErrors.length === 0, JSON.stringify(extensionErrors.slice(0, 3)));
@@ -913,9 +968,9 @@ async function proofBReview() {
   const state = {};
   const run = await createScopedSession("sdk-review", {
     driverState: state,
-    scriptFactory: ({ step, isExecutor, roleSection }) => {
+    scriptFactory: ({ step, isExecutor, stateNotice }) => {
       if (step === 0) return { text: "Plain reply before activation." };
-      const inReview = roleSection.includes("## Review context");
+      const inReview = stateNotice.includes('<orchestrator-state role="planner" mode="review">');
       if (!isExecutor && !inReview && !state.firstHandoff) {
         state.firstHandoff = true;
         return { text: "First handoff.", toolCalls: [{ name: "orchestrator_handoff", arguments: { plan: SMOKE_PLAN } }] };
@@ -953,13 +1008,13 @@ async function proofBReview() {
   const branch = run.getBranch();
   if (process.env.SMOKE_DEBUG === "1") {
     process.stdout.write(`DEBUG B-review steps=${run.stepCount()} outbound=${run.outbound.length}\n`);
-    for (const entry of run.outbound) process.stdout.write(`  #${entry.index} ${entry.model} role=${entry.roleSection.includes("## Your role: EXECUTOR") ? "executor" : entry.roleSection.includes("## Your role: PLANNER") ? "planner" : "none"} review=${entry.roleSection.includes("## Review context")}\n`);
+    for (const entry of run.outbound) process.stdout.write(`  #${entry.index} ${entry.model} role=${entry.role ?? "none"} review=${entry.stateNotice.includes('mode="review"')}\n`);
   }
   const roleEntries = branch.filter((entry) => entry.type === "custom" && entry.customType === "orchestrator:role");
   const done = roleEntries.at(-1);
   expect("B-review-a one send-back ends with reviewRound 1 (not 3)", done?.data?.reason === "done" && done?.data?.reviewRound === 1, `reason=${done?.data?.reason} reviewRound=${done?.data?.reviewRound}`);
-  const reviewSections = run.outbound.map((entry) => entry.roleSection).filter((sectionText) => sectionText.includes("## Review context"));
-  expect("B-review-b role prompt shows Review round 1/10 and never 11/10", reviewSections.some((sectionText) => sectionText.includes("Review round 1/10")) && !reviewSections.some((sectionText) => sectionText.includes("Review round 11/10")), `sections=${JSON.stringify(reviewSections.map((s) => s.match(/Review round \d+\/\d+\./)?.[0] ?? "missing"))}`);
+  const reviewNotices = run.outbound.map((entry) => entry.stateNotice).filter((noticeText) => noticeText.includes('<orchestrator-state role="planner" mode="review">'));
+  expect("B-review-b planner tail notice shows Review round 1/10 and never 11/10", reviewNotices.some((noticeText) => noticeText.includes("Review round 1/10")) && !reviewNotices.some((noticeText) => noticeText.includes("Review round 11/10")), `notices=${JSON.stringify(reviewNotices.map((s) => s.match(/Review round \d+\/\d+/)?.[0] ?? "missing"))}`);
   const folded = run.foldOrchestratorBranch(branch);
   const banner = [...folded.cardsByEntryId.values()].find((card) => card.kind === "banner");
   expect("B-review-c banner reports 2 rounds for one send-back", banner?.reviewRound === 1, `reviewRound=${banner?.reviewRound}`);
@@ -1083,7 +1138,7 @@ async function proofBGuard() {
   const branch = run.getBranch();
   if (process.env.SMOKE_DEBUG === "1") {
     process.stdout.write(`DEBUG B-guard steps=${run.stepCount()} outbound=${run.outbound.length} calls=${JSON.stringify(run.generatedCalls)}\n`);
-    for (const entry of run.outbound) process.stdout.write(`  #${entry.index} ${entry.model} role=${entry.roleSection.includes("## Your role: EXECUTOR") ? "executor" : "planner"}\n`);
+    for (const entry of run.outbound) process.stdout.write(`  #${entry.index} ${entry.model} role=${entry.role ?? "none"}\n`);
   }
   const folded = run.foldOrchestratorBranch(branch);
   const bashCall = run.generatedCalls.find((call) => call.name === "bash" && call.role === "executor");
