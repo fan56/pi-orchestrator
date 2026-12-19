@@ -72,7 +72,7 @@ import type { ToolInfoLike } from "./tool-visibility.ts";
 import type { DecisionCaller } from "../core/decision/caller.ts";
 import type { DecisionLog } from "../core/decision/log.ts";
 import { isDurableHost, isFinalReview, reviewContinuationBudget } from "./continuation-budget.ts";
-import type { SessionRuntime } from "./session-runtime.ts";
+import type { RunInputRecord, SessionRuntime } from "./session-runtime.ts";
 
 // ---------------------------------------------------------------------------
 // Callback contracts (injected by the composition root / WP-08a / WP-10 / WP-11b)
@@ -427,20 +427,43 @@ function guardrailAtTurnEnd(durableHost: boolean): boolean {
 }
 
 /**
- * C-05c (design §3.1 rule 6, v4): whether a busy-time input has reached the
- * request context — some `user` message whose full text equals the marker's
- * text exactly. Slash-prefixed inputs are expanded by the host before they
- * reach a request, so they never match and never clear here; their markers
- * are cleared at the lifecycle points only (design §3.1 rule 6).
+ * C-05c / C-05d (design §3.1 rule 6, v4.1): whether a busy-time input has
+ * reached the request context. A plain-text input counts as delivered when
+ * some `user` message's full text equals the input's text exactly. A
+ * slash-prefixed input is expanded by the host before it reaches a request,
+ * so full-text equality can never match it; per assumption A-8 the host
+ * stamps user messages no earlier than the `input` event, so such an input
+ * counts as delivered once a `user` message whose timestamp is not earlier
+ * than the input's arrival exists (design §3.1 rule 6b, C-10b to re-measure).
  */
-function inputReachedContext(messages: unknown, marker: { readonly text: string }): boolean {
+function inputReachedContext(messages: unknown, marker: RunInputRecord): boolean {
   if (!Array.isArray(messages)) return false;
+  const slashPrefixed = marker.text.startsWith("/");
   for (const message of messages) {
     const record = asRecord(message);
     if (record === null || read(record, "role") !== "user") continue;
+    if (slashPrefixed) {
+      // A-8: timestamp-based delivery check (the host expands the input).
+      const timestamp = read(record, "timestamp");
+      const time =
+        typeof timestamp === "number"
+          ? timestamp
+          : typeof timestamp === "string"
+            ? Date.parse(timestamp)
+            : Number.NaN;
+      if (Number.isFinite(time) && time >= marker.at) return true;
+      continue;
+    }
     if (contentText(read(record, "content")) === marker.text) return true;
   }
   return false;
+}
+
+/** C-05d (rule 6a): fold whitespace runs and truncate to 200 chars for the notice. */
+const UNDELIVERED_TEXT_MAX_CHARS = 200;
+
+function foldInputText(text: string): string {
+  return text.replace(/\s+/g, " ").trim().slice(0, UNDELIVERED_TEXT_MAX_CHARS);
 }
 
 // ---------------------------------------------------------------------------
@@ -852,7 +875,7 @@ export function registerOrchestratorHooks(
     // input, and the `user` entry below is written by the shared transition.
     runtime.chainActive = true;
     runtime.runStarted = true;
-    runtime.pendingRunInput = null;
+    runtime.undeliveredRunInputs = [];
     runtime.isRunning = true;
     const warning = runtime.consumeConfigWarning();
     if (warning !== null) ctx.ui.notify(warning, "warning");
@@ -993,7 +1016,7 @@ export function registerOrchestratorHooks(
       return undefined;
     }
     if (!runtime.chainActive) {
-      runtime.pendingRunInput = null;
+      runtime.undeliveredRunInputs = [];
       return undefined;
     }
     if (runtime.pendingOff) {
@@ -1004,7 +1027,10 @@ export function registerOrchestratorHooks(
     // host drops the queued input at the final boundary. Remember it so the
     // done boundary can tell the user once to send it again.
     if (runtime.finalReview) lateInputDuringFinalReview = true;
-    runtime.pendingRunInput = { text: event.text, source: event.source, at: Date.now() };
+    // C-05d (v4.1 §2): bounded queue instead of a single slot — several
+    // busy-time inputs may go unprocessed and must all surface in the
+    // chain-end notice (rule 6a).
+    runtime.recordRunInput({ text: event.text, source: event.source, at: Date.now() });
     runtime.queuedInputsInChain += 1;
     return undefined;
   });
@@ -1019,14 +1045,20 @@ export function registerOrchestratorHooks(
     const compensated =
       !runtime.runStarted && runtime.chainActive ? ensureRunStarted(ctx) : false;
     if (!compensated) reconcile(ctx);
-    // C-05c rule 6 (v4): once the marked busy-time input has entered a
-    // request context it is consumed — clear the marker so neither the
-    // durable settle guard nor any later logic can act on it again (F-8 /
-    // F-4). Slash-prefixed inputs never match by text (the host expands
-    // them), so their markers only clear at the lifecycle points.
-    const marker = runtime.pendingRunInput;
-    if (marker !== null && inputReachedContext(event.messages, marker)) {
-      runtime.pendingRunInput = null;
+    // C-05c rule 6 / C-05d rule 6b (v4.1): an undelivered busy-time input
+    // confirmed inside a request context leaves the notice queue (rule 6a)
+    // and refunds its continuation reserve — it no longer tightens the
+    // budget (F-8 / F-4). Slash-prefixed inputs are confirmed by timestamp
+    // (assumption A-8), plain ones by full-text equality.
+    if (runtime.undeliveredRunInputs.length > 0) {
+      const stillUndelivered = runtime.undeliveredRunInputs.filter(
+        (record) => !inputReachedContext(event.messages, record),
+      );
+      const deliveredCount = runtime.undeliveredRunInputs.length - stillUndelivered.length;
+      if (deliveredCount > 0) {
+        runtime.undeliveredRunInputs = stillUndelivered;
+        runtime.queuedInputsInChain = Math.max(0, runtime.queuedInputsInChain - deliveredCount);
+      }
     }
     const state = runtime.getState();
     const hiddenTools = computeHiddenToolNames({
@@ -1544,20 +1576,40 @@ export function registerOrchestratorHooks(
   pi.on("agent_settled", async (event, ctx) => {
     reconcile(ctx);
     runtime.isRunning = false;
-    // Design §2 / §3.1 rule 6 (v4): the chain ends here and a pending
-    // busy-time marker is dropped with it (review F-4: no carried slot at
-    // all — the host either consumed the input or runs it itself; the
-    // orchestrator never carries it into a later run). This handler must not
-    // call resetRunTracking(): the `toolRendererEngaged` observation survives
-    // until the session lifecycle events.
+    // Design §2 / §3.1 rule 6 (v4): the chain ends here and any still
+    // undelivered busy-time inputs are handled below (rule 6a) — the
+    // orchestrator never carries them into a later run (review F-4). This
+    // handler must not call resetRunTracking(): the `toolRendererEngaged`
+    // observation survives until the session lifecycle events.
     runtime.chainActive = false;
     runtime.runStarted = false;
     runtime.userTurnInRun = false;
     runtime.finalReview = false;
     lateInputDuringFinalReview = false;
     runtime.chainContinues = 0;
+    // C-05d rule 6b (v4.1): the host's settleRun edge (this event) zeroes the
+    // busy-input continuation reserve — inputs the host dropped (A-2) or
+    // drained never cost this chain a continuation; inputs still queued at
+    // the edge belong to the NEXT chain, whose counter starts at 0 anyway.
+    // The notice queue below deliberately survives this zeroing (rule 6a).
     runtime.queuedInputsInChain = 0;
-    runtime.pendingRunInput = null;
+    // C-05d rule 6a (v4.1, A-2 measured false): busy-time inputs that never
+    // entered a request context were silently dropped by the host — they are
+    // neither in any request nor on disk. Tell the user once, with the
+    // original texts, then drop them. No new run, no re-injection, no
+    // sendMessage (the user must resend themselves; option (b)'s risks are
+    // in the design §3.1 rationale). Multiple inputs merge into ONE notice,
+    // each original folded and truncated.
+    if (runtime.undeliveredRunInputs.length > 0) {
+      const quoted = runtime.undeliveredRunInputs
+        .map((record) => `- ${foldInputText(record.text)}`)
+        .join("\n");
+      ctx.ui.notify(
+        `${NOTICES.undeliveredInputs(runtime.undeliveredRunInputs.length)}\n${quoted}`,
+        "warning",
+      );
+    }
+    runtime.undeliveredRunInputs = [];
     runtime.cleanupTimers();
     // P1-8: an aborted run must not leave a stale stream preview on the card.
     runtime.clearStreamPreview();
@@ -1633,7 +1685,7 @@ export function registerOrchestratorHooks(
     // input and the budget counters cannot carry a dead chain's charge.
     if (!runtime.segmentAnnounced) {
       runtime.chainActive = false;
-      runtime.pendingRunInput = null;
+      runtime.undeliveredRunInputs = [];
       runtime.chainContinues = 0;
       runtime.queuedInputsInChain = 0;
     }

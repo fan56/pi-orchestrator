@@ -111,6 +111,13 @@ export const NOTICES = {
   /** Boundary notice entering the durable continuation budget's final review round (design §3.3). */
   finalReview:
     "Host continuation limit reached: this is the final review round. Do not call orchestrator_handoff — verify the work against the plan, then report the outcome to the user.",
+  /**
+   * Chain-end notice for busy-time inputs the host never delivered into any
+   * request context (design §3.1 rule 6a, v4.1). The originals are listed
+   * under this lead line (folded, truncated) by the caller.
+   */
+  undeliveredInputs: (count: number) =>
+    `Orchestrator: ${count} message(s) you sent while the agent was running were not processed by the host and were not saved. Send them again.`,
 } as const;
 
 // ---------------------------------------------------------------------------

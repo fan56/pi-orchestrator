@@ -50,6 +50,22 @@
  *         invalidated cases (I-R5, I-R9, I-R10 — carried-input / compensation-
  *         writes-entry scenarios) are deleted.
  *
+ * C-05d acceptance items (v4.1):
+ *
+ *   I-R21 measured real-process scenario replay: a busy-time input that
+ *         never enters a request context does not disturb the settle review;
+ *         `agent_settled` fires the chain-end notice exactly once, carrying
+ *         the original text, and the queue is empty afterwards;
+ *   I-R22 several unprocessed busy-time inputs merge into ONE notice; more
+ *         than 5 inputs list only the newest 5 (bounded queue, oldest drop);
+ *   I-R23 budget decoupling (rule 6b): an input confirmed inside a request
+ *         context refunds its reserve and never reaches the notice; the
+ *         settle boundary with no host-queued input zeroes the reserve;
+ *   I-R24 (A-8) a slash-prefixed input counts as delivered once a user
+ *         message stamped no earlier than the input exists; no notice;
+ *   I-R25 stable: a digested busy input never notifies; idle input and
+ *         `before_agent_start` clear the queue.
+ *
  * These tests wire the REAL hooks (`registerOrchestratorHooks`) with a real
  * `SessionRuntime` the test owns, so the new run-level flags are directly
  * observable: the composition root keeps its runtime private and must not
@@ -187,9 +203,11 @@ function roleEntries(harness: MockPiHarness, reason?: string): MockSessionEntry[
   );
 }
 
-/** Read through a function so assertion narrowing cannot type this as `null`. */
-function pendingInput(runtime: SessionRuntime): SessionRuntime["pendingRunInput"] {
-  return runtime.pendingRunInput;
+/** Latest observed run input (C-05d: last element of the bounded queue). */
+function pendingInput(
+  runtime: SessionRuntime,
+): SessionRuntime["undeliveredRunInputs"][number] | undefined {
+  return runtime.undeliveredRunInputs.at(-1);
 }
 
 /** Turn the durable-host signal on/off (fresh read on every hook call). */
@@ -230,11 +248,11 @@ test("I-R1 stable start path writes exactly one user entry per turn", async () =
     // Busy-time queued input observed, then its run starts the normal way —
     // the transition runs once for this prompt, never once per observation.
     await harness.dispatchInput({ text: "second turn", source: "interactive" });
-    assert.ok(runtime.pendingRunInput !== null, "busy input must be observed");
+    assert.ok(runtime.undeliveredRunInputs.length > 0, "busy input must be observed");
     assert.equal(runtime.queuedInputsInChain, 1);
     await harness.dispatchBeforeAgentStart("user", "second turn");
     assert.equal(roleEntries(harness, "user").length, 2);
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
   } finally {
     harness.dispose();
   }
@@ -250,7 +268,7 @@ test("I-R6 extension-source and idle input record no run marker", async () => {
     // Idle: no chain is active, so nothing is recorded.
     const idleResult = await harness.dispatchInput({ text: "idle hello", source: "interactive" });
     assert.equal(idleResult, undefined);
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
     assert.equal(runtime.queuedInputsInChain, 0);
 
     // Active chain, but the input is extension-issued (tool-internal).
@@ -258,10 +276,10 @@ test("I-R6 extension-source and idle input record no run marker", async () => {
     await harness.dispatchBeforeAgentStart("user", "start");
     const extensionResult = await harness.dispatchInput({ text: "tool noise", source: "extension" });
     assert.equal(extensionResult, undefined);
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
     assert.equal(runtime.queuedInputsInChain, 0);
 
-    // Control: a real busy-time user input IS recorded, single slot.
+    // Control: a real busy-time user input IS recorded (last slot of the queue).
     await harness.dispatchInput({ text: "real user input", source: "interactive" });
     const marker = pendingInput(runtime);
     assert.equal(marker?.text, "real user input");
@@ -288,7 +306,7 @@ test("I-R7 input during a pending off records no run marker", async () => {
       source: "interactive",
     });
     assert.equal(result, undefined);
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
     assert.equal(runtime.queuedInputsInChain, 0);
   } finally {
     harness.dispose();
@@ -318,7 +336,7 @@ test("I-R12 user turn sets userTurnInRun; agent_settled clears it and drops the 
     assert.equal(runtime.userTurnInRun, false);
     assert.equal(runtime.chainActive, false);
     assert.equal(runtime.runStarted, false);
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
     assert.equal(runtime.chainContinues, 0);
     assert.equal(runtime.queuedInputsInChain, 0);
   } finally {
@@ -337,12 +355,12 @@ test("session_start and session_tree reset all run tracking flags", async () => 
     await harness.dispatchBeforeAgentStart("user", "start");
     await harness.dispatchInput({ text: "busy input", source: "interactive" });
     assert.equal(runtime.chainActive, true);
-    assert.ok(runtime.pendingRunInput !== null);
+    assert.ok(runtime.undeliveredRunInputs.length > 0);
 
     await harness.dispatchSessionTree("leaf-2", "leaf-1");
     assert.equal(runtime.chainActive, false);
     assert.equal(runtime.runStarted, false);
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
     assert.equal(runtime.segmentAnnounced, false);
     assert.equal(runtime.userTurnInRun, false);
     assert.equal(runtime.chainContinues, 0);
@@ -439,7 +457,7 @@ test("I-R3 durable queued-input run compensates with zero entries and classifies
 
     // Busy-time input queues while the executor run is still going.
     await harness.dispatchInput({ text: "deploy now please", source: "interactive" });
-    assert.ok(runtime.pendingRunInput !== null);
+    assert.ok(runtime.undeliveredRunInputs.length > 0);
     assert.equal(runtime.queuedInputsInChain, 1);
     const usersBefore = roleEntries(harness, "user").length;
 
@@ -489,7 +507,7 @@ test("I-R4 restart-style resume compensates with no entry and no user turn", asy
     assert.equal(runtime.runStarted, true);
     assert.equal(runtime.chainActive, true);
     assert.equal(runtime.userTurnInRun, false, "no user turn without a usable input");
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
   } finally {
     harness.dispose();
   }
@@ -514,7 +532,7 @@ test("I-R8 busy-time steer digested by the run: the continuation writes no user 
     // step). Under v4 its marker is simply not consumed by the compensation;
     // it clears when the text reaches a request context or the chain ends.
     await harness.dispatchInput({ text: "also add tests", source: "interactive" });
-    assert.ok(runtime.pendingRunInput !== null);
+    assert.ok(runtime.undeliveredRunInputs.length > 0);
     const usersBefore = roleEntries(harness, "user").length;
 
     const settle = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
@@ -528,7 +546,7 @@ test("I-R8 busy-time steer digested by the run: the continuation writes no user 
       usersBefore,
       "the steer must NOT become a user entry",
     );
-    assert.ok(runtime.pendingRunInput !== null, "the compensation leaves the marker alone");
+    assert.ok(runtime.undeliveredRunInputs.length > 0, "the compensation leaves the marker alone");
     assert.equal(runtime.userTurnInRun, false, "the compensation is not a user turn");
     assert.equal(runtime.chainContinues, 1);
     assert.equal(runtime.isRunning, true);
@@ -610,7 +628,7 @@ test("I-R13 durable, hasPendingMessages true: settle early-exits and the host co
     // marker clears (C-05c's inputReachedContext; the C-05d aftermath —
     // notification / budget refund — is out of this package).
     await harness.emitContextWithSystem(contextWithUserText("switch to the fallback"));
-    assert.equal(runtime.pendingRunInput, null, "the marker clears once the input entered the context");
+    assert.equal(runtime.undeliveredRunInputs.length, 0, "the marker clears once the input entered the context");
     setPendingMessages(harness, false);
     const review = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
     assert.equal(review.continue, true, "with the input consumed the settle reviews normally");
@@ -677,7 +695,7 @@ test("I-R14 stable busy-time followUp enters the current run's context: no entry
     // A follow-up queued while busy is consumed by the CURRENT run's next
     // request — no before_agent_start ever fires for it (F-8).
     await harness.dispatchInput({ text: "follow-up detail", source: "interactive" });
-    assert.ok(runtime.pendingRunInput !== null);
+    assert.ok(runtime.undeliveredRunInputs.length > 0);
 
     await harness.emitContextWithSystem(contextWithUserText("follow-up detail"));
 
@@ -686,7 +704,7 @@ test("I-R14 stable busy-time followUp enters the current run's context: no entry
       usersBefore,
       "no user entry for the busy-time followUp",
     );
-    assert.equal(runtime.pendingRunInput, null, "the marker clears once the input reached the context");
+    assert.equal(runtime.undeliveredRunInputs.length, 0, "the marker clears once the input reached the context");
 
     // The run settles as usual: the followUp never turned into a user turn.
     await harness.dispatchAgentSettled(false);
@@ -721,11 +739,11 @@ test("I-R15 non-settle continuation with an unentered input writes no entry; the
 
     assert.equal(harness.getBranch().length, branchLength, "a non-settle continuation writes no entry");
     assert.equal(roleEntries(harness, "user").length, usersBefore);
-    assert.ok(runtime.pendingRunInput !== null, "the marker waits: the input has not entered a context");
+    assert.ok(runtime.undeliveredRunInputs.length > 0, "the marker waits: the input has not entered a context");
 
     // Later the input reaches the request context: the marker clears.
     await harness.emitContextWithSystem(contextWithUserText("meanwhile also do X"));
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
   } finally {
     harness.dispose();
   }
@@ -754,7 +772,7 @@ test("I-R16 request-first non-settle continuation with an unentered input writes
     ]);
 
     assert.equal(roleEntries(harness, "user").length, usersBefore, "no user entry (F-1)");
-    assert.ok(runtime.pendingRunInput !== null, "the text never matched: the marker stays");
+    assert.ok(runtime.undeliveredRunInputs.length > 0, "the text never matched: the marker stays");
     assert.equal(runtime.getState().role, "executor", "the role is kept across the continuation");
     assert.ok(Array.isArray(messages));
   } finally {
@@ -772,7 +790,7 @@ test("I-R17 agent_end without agent_start closes the chain; the next idle input 
     await activate(harness, runtime);
     await harness.dispatchBeforeAgentStart("user", "doomed run");
     await harness.dispatchInput({ text: "queued into the void", source: "interactive" });
-    assert.ok(runtime.pendingRunInput !== null);
+    assert.ok(runtime.undeliveredRunInputs.length > 0);
     assert.equal(runtime.queuedInputsInChain, 1);
 
     // `_prepareRun()` throws: agent_end fires but agent_settled never will,
@@ -780,7 +798,7 @@ test("I-R17 agent_end without agent_start closes the chain; the next idle input 
     await harness.dispatchAgentEnd();
 
     assert.equal(runtime.chainActive, false, "the chain is closed at agent_end (F-3)");
-    assert.equal(runtime.pendingRunInput, null, "the stale marker is dropped");
+    assert.equal(runtime.undeliveredRunInputs.length, 0, "the stale marker is dropped");
     assert.equal(runtime.chainContinues, 0);
     assert.equal(runtime.queuedInputsInChain, 0, "the budget is not charged for a dead chain");
     assert.equal(runtime.isRunning, false);
@@ -788,7 +806,7 @@ test("I-R17 agent_end without agent_start closes the chain; the next idle input 
 
     // The next idle input starts fresh: no marker, no budget charge.
     await harness.dispatchInput({ text: "fresh start", source: "interactive" });
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
     assert.equal(runtime.queuedInputsInChain, 0);
   } finally {
     harness.dispose();
@@ -843,9 +861,9 @@ test("I-R19 idle input clears a stale marker; compensation under pendingOff or r
   try {
     // A marker left over from a chain that ended abnormally is dropped by
     // the next idle input (the user started fresh).
-    runtime.pendingRunInput = { text: "stale", source: "interactive", at: 0 };
+    runtime.undeliveredRunInputs = [{ text: "stale", source: "interactive", at: 0 }];
     await harness.dispatchInput({ text: "fresh", source: "interactive" });
-    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
 
     // Compensation while an off is pending: no throw, no entry.
     runtime.chainActive = true;
@@ -863,6 +881,246 @@ test("I-R19 idle input clears a stale marker; compensation under pendingOff or r
     assert.equal(harness.getBranch().length, branchLength, "no entry without a role");
     assert.equal(runtime.isRunning, true);
     assert.equal(runtime.userTurnInRun, false);
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// C-05d (v4.1): chain-end notice for dropped busy-time inputs (rule 6a),
+// budget decoupling (rule 6b) and the A-8 timestamp detection
+// ---------------------------------------------------------------------------
+
+/** The lead line every chain-end "not processed" notice starts with. */
+function undeliveredNotices(harness: MockPiHarness): { message: string; type: string }[] {
+  return harness.notifications.filter(
+    (notification) =>
+      notification.type === "warning" &&
+      notification.message.includes("were not processed by the host"),
+  );
+}
+
+/** One executor run in progress: activated, first turn started, executor role committed. */
+async function startExecutorRun(
+  harness: MockPiHarness,
+  runtime: SessionRuntime,
+): Promise<void> {
+  await activate(harness, runtime);
+  await harness.dispatchBeforeAgentStart("user", "task one");
+  await harness.dispatchAgentStart();
+  becomeExecutor(harness, runtime);
+}
+
+// I-R21 (v4.1): the measured real-process scenario — a busy-time input the
+// host never delivers into any request context. The settle must still run the
+// ordinary review (no early exit), and the chain end must tell the user once,
+// with the original text, that the input was not processed (rule 6a).
+
+test("I-R21 durable: an input that never enters a context does not disturb the review and is reported once at the chain end", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    setDurable(true);
+    await startExecutorRun(harness, runtime);
+
+    // The measured scenario: sent via RPC while the executor was running, it
+    // never appears in any request context (the host silently drops it).
+    await harness.dispatchInput({ text: "switch to the fallback", source: "rpc" });
+    assert.equal(runtime.undeliveredRunInputs.length, 1, "the input is queued for the notice");
+    await harness.dispatchAgentEnd();
+    setPendingMessages(harness, false);
+
+    const settle = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
+    assert.equal(settle.continue, true, "no host queue: the settle review happens normally");
+    assert.equal(runtime.chainContinues, 1, "the review continuation is requested");
+
+    const warningsBefore = harness.notifications.length;
+    await harness.dispatchAgentSettled(false);
+    const notices = undeliveredNotices(harness).slice();
+    assert.equal(notices.length, 1, "exactly one chain-end notice");
+    assert.match(notices[0].message, /1 message\(s\)/);
+    assert.match(notices[0].message, /switch to the fallback/, "the original text is quoted");
+    assert.equal(
+      harness.notifications.length - warningsBefore,
+      notices.length,
+      "no other warning joins the notice",
+    );
+    assert.equal(runtime.undeliveredRunInputs.length, 0, "the queue clears after the notice");
+    assert.equal(runtime.queuedInputsInChain, 0);
+  } finally {
+    setDurable(false);
+    harness.dispose();
+  }
+});
+
+// I-R22 (v4.1): several unprocessed busy-time inputs merge into ONE notice;
+// the bounded queue (max 5, oldest dropped) lists only the newest 5.
+
+test("I-R22 durable: three unprocessed inputs merge into one notice; more than five list only the newest five", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    setDurable(true);
+    await startExecutorRun(harness, runtime);
+
+    for (const text of ["first ask", "second ask", "third ask"]) {
+      await harness.dispatchInput({ text, source: "interactive" });
+    }
+    assert.equal(runtime.undeliveredRunInputs.length, 3);
+    await harness.dispatchAgentEnd();
+    setPendingMessages(harness, false);
+    await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
+    await harness.dispatchAgentSettled(false);
+
+    const notices = undeliveredNotices(harness);
+    assert.equal(notices.length, 1, "ONE merged notice, not one per input");
+    assert.match(notices[0].message, /3 message\(s\)/);
+    assert.match(notices[0].message, /first ask/);
+    assert.match(notices[0].message, /second ask/);
+    assert.match(notices[0].message, /third ask/);
+
+    // Over the bound: six busy-time inputs keep only the newest five.
+    await startExecutorRun(harness, runtime);
+    for (const text of ["m1", "m2", "m3", "m4", "m5", "m6"]) {
+      await harness.dispatchInput({ text, source: "interactive" });
+    }
+    assert.equal(
+      runtime.undeliveredRunInputs.length,
+      5,
+      "the bounded queue keeps the newest five",
+    );
+    assert.equal(runtime.undeliveredRunInputs[0].text, "m2", "the oldest was dropped");
+    await harness.dispatchAgentEnd();
+    await harness.dispatchAgentSettled(false);
+    const boundedNotices = undeliveredNotices(harness).slice(1);
+    assert.equal(boundedNotices.length, 1);
+    assert.match(boundedNotices[0].message, /5 message\(s\)/);
+    assert.doesNotMatch(boundedNotices[0].message, /\bm1\b/, "the oldest input is gone");
+    for (const text of ["m2", "m3", "m4", "m5", "m6"]) {
+      assert.match(boundedNotices[0].message, new RegExp(`\\b${text}\\b`));
+    }
+  } finally {
+    setDurable(false);
+    harness.dispose();
+  }
+});
+
+// I-R23 (v4.1 rule 6b): budget decoupling — an input confirmed inside a
+// request context refunds its continuation reserve and never reaches the
+// notice; the settle boundary without host-queued input zeroes the reserve.
+
+test("I-R23 entering the context refunds the reserve; the settle boundary without a host queue zeroes it", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await startExecutorRun(harness, runtime);
+
+    // Refund site 1: the input enters the request context.
+    await harness.dispatchInput({ text: "digested detail", source: "interactive" });
+    assert.equal(runtime.queuedInputsInChain, 1);
+    await harness.emitContextWithSystem(contextWithUserText("digested detail"));
+    assert.equal(runtime.queuedInputsInChain, 0, "delivered: the reserve is refunded");
+    assert.equal(runtime.undeliveredRunInputs.length, 0, "delivered: out of the notice queue");
+
+    await harness.dispatchAgentSettled(false);
+    assert.equal(undeliveredNotices(harness).length, 0, "a delivered input never notifies");
+
+    // Refund site 2: the settle edge (the host's settleRun → agent_settled)
+    // with no host-queued input zeroes the reserve of inputs the host
+    // dropped; the notice queue survives until after the notice fires.
+    await startExecutorRun(harness, runtime);
+    await harness.dispatchInput({ text: "doomed input", source: "interactive" });
+    assert.equal(runtime.queuedInputsInChain, 1);
+    assert.equal(runtime.undeliveredRunInputs.length, 1);
+    await harness.dispatchAgentEnd();
+    setPendingMessages(harness, false);
+    await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
+    await harness.dispatchAgentSettled(false);
+    assert.equal(
+      runtime.queuedInputsInChain,
+      0,
+      "the settle edge zeroes the dropped inputs' reserve",
+    );
+    const notices = undeliveredNotices(harness);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].message, /doomed input/);
+    assert.doesNotMatch(notices[0].message, /digested detail/, "delivered inputs are not listed");
+  } finally {
+    harness.dispose();
+  }
+});
+
+// I-R24 (v4.1, A-8): a slash-prefixed input is expanded by the host, so it
+// counts as delivered once a user message stamped no earlier than the input
+// event exists; no chain-end notice for it.
+
+test("I-R24 slash-prefixed input is judged by message timestamp, not text equality", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await startExecutorRun(harness, runtime);
+
+    await harness.dispatchInput({ text: "/compact now", source: "interactive" });
+    const inputAt = runtime.undeliveredRunInputs[0].at;
+
+    // A context whose user message predates the input must NOT count.
+    await harness.emitContextWithSystem([
+      { role: "system", content: "base", sections: {}, timestamp: 0 },
+      { role: "user", content: [{ type: "text", text: "expanded slash output" }], timestamp: 0 },
+    ]);
+    assert.equal(
+      runtime.undeliveredRunInputs.length,
+      1,
+      "an older user message does not prove delivery",
+    );
+
+    // A user message stamped at/after the input does (A-8).
+    await harness.emitContextWithSystem([
+      { role: "system", content: "base", sections: {}, timestamp: 0 },
+      {
+        role: "user",
+        content: [{ type: "text", text: "expanded slash output" }],
+        timestamp: inputAt + 1,
+      },
+    ]);
+    assert.equal(runtime.undeliveredRunInputs.length, 0, "delivered by timestamp");
+    assert.equal(runtime.queuedInputsInChain, 0, "the reserve is refunded too");
+
+    await harness.dispatchAgentSettled(false);
+    assert.equal(undeliveredNotices(harness).length, 0, "no notice for a slash input");
+  } finally {
+    harness.dispose();
+  }
+});
+
+// I-R25 (v4.1): stable hosts digest busy-time inputs inside the current run,
+// so they reach a request context and never notify; idle input and
+// `before_agent_start` clear a leftover queue.
+
+test("I-R25 stable: a digested busy input never notifies; idle input and before_agent_start clear the queue", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await startExecutorRun(harness, runtime);
+
+    await harness.dispatchInput({ text: "digested detail", source: "interactive" });
+    assert.equal(runtime.undeliveredRunInputs.length, 1);
+    await harness.emitContextWithSystem(contextWithUserText("digested detail"));
+    assert.equal(runtime.undeliveredRunInputs.length, 0);
+
+    await harness.dispatchAgentSettled(false);
+    assert.equal(
+      undeliveredNotices(harness).length,
+      0,
+      "stable: the digested input must not produce the notice (I-R25)",
+    );
+
+    // `before_agent_start` drops any leftover queue — this run's prompt IS
+    // the input, so nothing can be unprocessed.
+    runtime.undeliveredRunInputs = [{ text: "leftover", source: "rpc", at: Date.now() }];
+    await harness.dispatchBeforeAgentStart("user", "next task");
+    assert.equal(runtime.undeliveredRunInputs.length, 0, "before_agent_start clears the queue");
+
+    // An idle input (no chain) drops a stale queue too.
+    await harness.dispatchAgentSettled(false);
+    runtime.undeliveredRunInputs = [{ text: "stale", source: "rpc", at: Date.now() }];
+    await harness.dispatchInput({ text: "fresh", source: "interactive" });
+    assert.equal(runtime.undeliveredRunInputs.length, 0, "idle input clears the queue");
   } finally {
     harness.dispose();
   }

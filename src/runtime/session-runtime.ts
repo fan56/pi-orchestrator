@@ -155,6 +155,9 @@ export interface RunInputRecord {
   readonly at: number;
 }
 
+/** C-05d (§2): bound of the undelivered-input queue; beyond it the oldest is dropped. */
+export const MAX_UNDELIVERED_RUN_INPUTS = 5;
+
 export class SessionRuntime {
   // Lifecycle flags (P0-1 / P0-3 / P0-2 / P1-5 / P2-5).
   hydrated = false;
@@ -197,16 +200,19 @@ export class SessionRuntime {
   /** This run segment already ran its full start handling (start path or compensation). */
   runStarted = false;
   /**
-   * Busy-time user input inside the chain that has not reached a request
-   * context yet (v4, F5). Single slot, latest wins. It drives NO entry write
-   * (C-05c: busy-time inputs keep the current role on both hosts); its only
-   * consumer is the durable settle guard (§3.1 rule 6). Cleared when the
-   * input appears in a request context (`inputReachedContext`), at the
-   * `before_agent_start` entry, at `agent_settled`, at a prepare-failed
-   * `agent_end` (F-3), at the next idle input and on the session lifecycle
-   * events.
+   * Busy-time user inputs inside the chain that have not reached a request
+   * context yet (v4.1, C-05d §2): bounded queue, oldest dropped beyond
+   * `MAX_UNDELIVERED_RUN_INPUTS`. It drives NO entry write (C-05c: busy-time
+   * inputs keep the current role on both hosts) and no longer participates in
+   * the budget either (rule 6b: hooks refunds `queuedInputsInChain` when an
+   * input is confirmed inside a context). Its only consumer is the chain-end
+   * "not processed" notice (§3.1 rule 6a). Cleared entry by entry when an
+   * input appears in a request context (`inputReachedContext`), wholesale at
+   * the `before_agent_start` entry, at `agent_settled` (after the notice), at
+   * a prepare-failed `agent_end` (F-3), at the next idle input and on the
+   * session lifecycle events.
    */
-  pendingRunInput: RunInputRecord | null = null;
+  undeliveredRunInputs: RunInputRecord[] = [];
   /**
    * F-3 (v4): whether this run segment reached `agent_start`. Set by every
    * `ensureRunStarted` call (the `agent_start` listener being the ordinary
@@ -242,6 +248,14 @@ export class SessionRuntime {
 
   readonly configStore: ConfigStore;
 
+  /** C-05d (§2): bounded push — more than `MAX_UNDELIVERED_RUN_INPUTS` drops the oldest. */
+  recordRunInput(record: RunInputRecord): void {
+    this.undeliveredRunInputs.push(record);
+    while (this.undeliveredRunInputs.length > MAX_UNDELIVERED_RUN_INPUTS) {
+      this.undeliveredRunInputs.shift();
+    }
+  }
+
   private readonly ws: FoldWorkspace = createFoldWorkspace();
   private readonly appliedEntryIds: Set<string> = new Set<string>();
   private tui: RuntimeTui | null = null;
@@ -269,7 +283,7 @@ export class SessionRuntime {
   resetRunTracking(): void {
     this.chainActive = false;
     this.runStarted = false;
-    this.pendingRunInput = null;
+    this.undeliveredRunInputs = [];
     this.segmentAnnounced = false;
     this.userTurnInRun = false;
     this.chainContinues = 0;
