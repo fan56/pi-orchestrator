@@ -84,7 +84,7 @@ All settings live in `~/.pi/agent/pi-orchestrator.json`, or in `<PI_CODING_AGENT
 
 ## Using it on pi-durable-tui
 
-[pi-durable-tui](https://www.npmjs.com/package/@aiwayds/pi-durable-tui) shares `~/.pi/agent` with regular pi, so a pi-orchestrator that is already installed there is loaded automatically — there is nothing extra to install or configure. To turn it off in that host, use the host's own extension switch, the same way you would disable any other installed extension.
+[pi-durable-tui](https://www.npmjs.com/package/@aiwayds/pi-durable-tui) shares `~/.pi/agent` with regular pi, so a pi-orchestrator that is already installed there is loaded automatically — there is nothing extra to install or configure. To turn it off in that host, run `/extensions` in its UI and uncheck `pi-orchestrator` (takes effect after a restart), or start the host with `--no-extensions` to launch it without any extensions at all.
 
 Supported hosts: `@earendil-works/pi-coding-agent` `>= 1.8.0` (CI covers 1.8.0 and 1.10.0, each on Node 22 and 24) and `@aiwayds/pi-durable-tui` `0.16.0` (Node `>= 24`).
 
