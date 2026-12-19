@@ -29,3 +29,9 @@ The Planner's handoff can carry an optional structured task graph. dsh-orchestra
 - A structured handoff costs the Executor one `orchestrator_task_update` call per task transition; plans without tasks keep the old shape and cost nothing extra.
 - The task graph does not survive `/resume`: a resumed session runs the remaining work as a plain serial loop.
 - Known gap: the executor tail view's `tasks` / `order` fields are declared in `ExecutorStateView` but not wired (`TODO(WP-14a)` in the executor branch of `tailNotice`). Ledger records carry no task instruction, so the task spec cannot be reconstructed from `taskRun`; the plan text itself already contains all tasks and their order. <!-- review-pending: executor tail task list not wired -->
+
+## Known limitations
+
+- Write-scope matching is lexical: `scopeViolationsOf` and `matchesEntry` in `src/core/task-ledger.ts` compare resolved paths with string prefix and glob matching only and never resolve symbolic links, so a write that leaves the repository through a symlink inside it is not recorded as a scope violation.
+- Brace expansion `{a,b}` has two different meanings across the places that scan `writes` patterns: task-graph conflict detection (`GLOB_CHAR_RE` in `src/core/plan-tasks.ts`) treats `{...}` as glob syntax, while the ledger's out-of-scope recording (`matchesEntry` in `src/core/task-ledger.ts`) treats only `*`, `?`, and `[...]` as glob syntax and matches `{a,b}` literally.
+- Plan artifact directories are named by `sanitizedSessionDirName` in `src/infra/plan-artifacts.ts`, which maps every character outside `A-Za-z0-9._-` to `-` but preserves letter case. On a case-insensitive filesystem, two session ids differing only in case sanitize to names that share one directory (session ids are host-generated, so the practical probability is negligible).
