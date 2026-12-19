@@ -502,6 +502,19 @@ test("I-C6 durable: an input sent during the final review warns once and the don
     );
     assert.equal(late.length, 1, "the late-input warning fires exactly once");
     assert.equal(late[0]?.type, "warning");
+
+    // R-2: the chain still settles after the done boundary — and the rule 6a
+    // chain-end notice must NOT report the late input a second time (the
+    // late-input warning above already covered it).
+    await harness.dispatchAgentSettled(false);
+    const lateAfterSettled = harness.notifications.filter((n) =>
+      n.message.startsWith("Orchestrator: host continuation limit reached. The message sent during the final review"),
+    );
+    assert.equal(lateAfterSettled.length, 1, "still exactly one late-input warning after the settle");
+    const rule6a = harness.notifications.filter(
+      (n) => n.type === "warning" && n.message.includes("were not processed by the host"),
+    );
+    assert.equal(rule6a.length, 0, "the chain-end notice does not repeat the late input");
   } finally {
     setDurable(false);
     harness.dispose();

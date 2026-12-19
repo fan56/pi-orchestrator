@@ -1026,11 +1026,19 @@ export function registerOrchestratorHooks(
     // cannot be run — the chain has no continuation left, and the durable
     // host drops the queued input at the final boundary. Remember it so the
     // done boundary can tell the user once to send it again.
-    if (runtime.finalReview) lateInputDuringFinalReview = true;
+    const duringFinalReview = runtime.finalReview;
+    if (duringFinalReview) lateInputDuringFinalReview = true;
     // C-05d (v4.1 §2): bounded queue instead of a single slot — several
     // busy-time inputs may go unprocessed and must all surface in the
-    // chain-end notice (rule 6a).
-    runtime.recordRunInput({ text: event.text, source: event.source, at: Date.now() });
+    // chain-end notice (rule 6a). Final-review arrivals carry the R-2 flag:
+    // the done boundary's late-input warning reports them, so rule 6a must
+    // not repeat them.
+    runtime.recordRunInput({
+      text: event.text,
+      source: event.source,
+      at: Date.now(),
+      ...(duringFinalReview ? { duringFinalReview: true } : {}),
+    });
     runtime.queuedInputsInChain += 1;
     return undefined;
   });
@@ -1549,7 +1557,17 @@ export function registerOrchestratorHooks(
           // the in-memory branch and the direct write converge here instead
           // of waiting for the next reconcile / EntryRenderer pass.
           runtime.applyCommittedEntry(ctx.sessionManager.getBranch().at(-1));
-          if (lateInputReport) ctx.ui.notify(LATE_INPUT_UI_NOTICE, "warning");
+          if (lateInputReport) {
+            ctx.ui.notify(LATE_INPUT_UI_NOTICE, "warning");
+            // R-2 de-dup: the late-input warning just reported every input
+            // that arrived during the final review — drop those records from
+            // the notice queue so `agent_settled`'s rule 6a notice does not
+            // report the same messages a second time. Earlier undelivered
+            // inputs still go through the merged rule 6a notice.
+            runtime.undeliveredRunInputs = runtime.undeliveredRunInputs.filter(
+              (record) => record.duringFinalReview !== true,
+            );
+          }
           return { entries: [], continue: false };
         }
         return {

@@ -153,6 +153,13 @@ export interface RunInputRecord {
   readonly text: string;
   readonly source: "interactive" | "rpc" | "extension";
   readonly at: number;
+  /**
+   * R-2 de-dup: the input arrived while the final review was running, so the
+   * budget-spent done boundary already reported it via the late-input
+   * warning — the record is dropped from the notice queue there and
+   * `agent_settled`'s rule 6a notice must not repeat it.
+   */
+  readonly duringFinalReview?: boolean;
 }
 
 /** C-05d (§2): bound of the undelivered-input queue; beyond it the oldest is dropped. */
