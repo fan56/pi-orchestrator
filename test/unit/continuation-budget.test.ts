@@ -84,6 +84,10 @@ test("durable budget 5: used 4 is the final review, used 3 is not", () => {
   assert.equal(isFinalReview({ used: 3, queuedInputs: 0, durable: true }), false);
 });
 
+test("R7 boundary: over-budget chain (used 5) still final, never a new round", () => {
+  assert.equal(isFinalReview({ used: 5, queuedInputs: 0, durable: true }), true);
+});
+
 test("queued inputs pull the final review earlier", () => {
   // budget = 3 → final at used 2.
   assert.equal(isFinalReview({ used: 2, queuedInputs: 2, durable: true }), true);
