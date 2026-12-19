@@ -21,6 +21,7 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { RouteConfig, RoleEntryData } from "../core/types.ts";
 import { ENTRY_ROLE } from "../core/types.ts";
 import { validateEffectiveConfig, VIRTUAL_MODEL_ID, VIRTUAL_PROVIDER } from "../core/config-model.ts";
+import { effectivePlannerExtraTools } from "../core/policy.ts";
 import type { DecisionStats } from "../core/decision/caller.ts";
 import { styleFromAskStyle } from "../core/decision-style.ts";
 import type { SessionRuntime } from "./session-runtime.ts";
@@ -207,9 +208,10 @@ function statusText(pi: ExtensionAPI, runtime: SessionRuntime, ctx: ExtensionCon
   // C-11 host-dependent tail above is untouched; these two lines append after
   // it and read only plain runtime/config fields, so non-TUI modes are safe.
   lines.push(`Decision style: ${decisionStyleStatusValue(runtime, config.askStyle)}`);
+  const extraTools = effectivePlannerExtraTools(config.plannerExtraTools);
   lines.push(
-    config.plannerExtraTools.length > 0
-      ? `Planner extra tools: ${config.plannerExtraTools.join(", ")}`
+    extraTools.length > 0
+      ? `Planner extra tools: ${extraTools.join(", ")}`
       : "Planner extra tools: none",
   );
   return lines.join("\n");

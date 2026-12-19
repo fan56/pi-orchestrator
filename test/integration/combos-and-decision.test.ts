@@ -516,7 +516,7 @@ describe("composition root wiring (WP-15)", () => {
       "a configured category list must render as its categories",
     );
     assert.ok(
-      harness.notifications.some((n) => n.message.includes("Planner extra tools: ctx7, read")),
+      harness.notifications.some((n) => n.message.includes("Planner extra tools: ctx7")),
       "the effective planner extra tools must be listed",
     );
   });
