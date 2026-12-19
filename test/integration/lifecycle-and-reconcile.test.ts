@@ -312,7 +312,10 @@ test("an exception from setModel still resets internalModelSwitch via try/finall
 // ---------------------------------------------------------------------------
 
 for (const reviewState of ["review", "progress", "tool-failures"] as const) {
-  test(`agent_settled(aborted) backfills a Completion Banner from ${reviewState}`, async () => {
+  // WP-14a: the Stop no longer backfills the banner at settle — it stages
+  // `pendingAbortResume`, and the banner lands when the user's next turn
+  // opens, BEFORE the `user` entry (behavior 1 + 2).
+  test(`agent_settled(aborted) defers the Completion Banner to the user's next turn from ${reviewState}`, async () => {
     const harness = setup();
     try {
       if (reviewState === "progress") patchConfig(harness, { executorStepCap: 5 });
@@ -348,14 +351,25 @@ for (const reviewState of ["review", "progress", "tool-failures"] as const) {
         assert.equal(reasonOf(boundary.entries[0]), "tool-failures");
       }
 
-      // The user presses Esc during the Planner review step.
+      // The user presses Esc during the Planner review step: no banner yet,
+      // the transition entry stays the last one on the branch.
       await harness.dispatchAgentSettled(true);
+      assert.equal(reasonOf(roleEntries(harness).at(-1)), reviewState);
+      assert.equal(
+        roleEntries(harness).filter((entry) => reasonOf(entry) === "done").length,
+        0,
+      );
 
-      const done = roleEntries(harness).at(-1);
-      assert.equal(reasonOf(done), "done", "an aborted review must still produce a banner entry");
+      // The user's next turn writes done(aborted) FIRST, then the user entry.
+      await harness.dispatchBeforeAgentStart("user", "how far did it get?");
+
+      const entries = roleEntries(harness);
+      const done = entries.at(-2);
+      assert.equal(reasonOf(done), "done", "an aborted review still produces a banner entry");
       assert.equal((done?.data as { aborted?: boolean })?.aborted, true);
       const summary = (done?.data as { summary?: string })?.summary ?? "";
       assert.match(summary, /Planner's final reply was interrupted during review/);
+      assert.equal(reasonOf(entries.at(-1)), "user");
       assert.equal(harness.setActiveToolsCallCount, 0);
     } finally {
       harness.dispose();
