@@ -50,8 +50,23 @@ export const PLANNER_FILE_READ_TOOLS: ReadonlySet<string> = new Set([
   "ls",
 ]);
 
-/** The four tools registered by this extension itself (activation-only exposure). */
+/** The five tools registered by this extension itself (activation-only exposure). */
 export const ORCHESTRATOR_OWNED_TOOLS: ReadonlySet<string> = new Set([
+  "git_inspect",
+  "todo_write",
+  "ask_user_question",
+  "orchestrator_handoff",
+  "orchestrator_task_update",
+]);
+
+/**
+ * Owned tools the Planner may call. `orchestrator_task_update` is owned for
+ * registration/visibility bookkeeping but deliberately NOT Planner-allowed
+ * (design §4.4): it is the Executor's reporting tool, hidden from the
+ * Planner, and a stray Planner call is denied by the role gate instead of
+ * being silently admitted by the allowlist.
+ */
+const PLANNER_OWNED_TOOLS: ReadonlySet<string> = new Set([
   "git_inspect",
   "todo_write",
   "ask_user_question",
@@ -73,7 +88,7 @@ export const TOPIC_MEMORY_TOOLS: ReadonlySet<string> = new Set([
  */
 export const PLANNER_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   ...PLANNER_FILE_READ_TOOLS,
-  ...ORCHESTRATOR_OWNED_TOOLS,
+  ...PLANNER_OWNED_TOOLS,
   ...TOPIC_MEMORY_TOOLS,
 ]);
 

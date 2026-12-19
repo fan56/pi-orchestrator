@@ -60,8 +60,18 @@ describe("PLANNER_ALLOWED_TOOLS - strict allowlist", () => {
       assert.equal(plannerDenialReason(name, legalArgs[name] ?? {}), null, `${name} must be allowed`);
     }
     assert.deepEqual([...PLANNER_FILE_READ_TOOLS], ["read", "grep", "find", "ls"]);
-    assert.equal(ORCHESTRATOR_OWNED_TOOLS.size, 4);
+    assert.equal(ORCHESTRATOR_OWNED_TOOLS.size, 5);
     assert.equal(TOPIC_MEMORY_TOOLS.size, 5);
+  });
+
+  test("orchestrator_task_update is owned but not Planner-allowed (design §4.4)", () => {
+    assert.equal(isOrchestratorOwnedToolName("orchestrator_task_update"), true);
+    assert.equal(PLANNER_ALLOWED_TOOLS.has("orchestrator_task_update"), false);
+    assert.equal(isPlannerAllowedToolName("orchestrator_task_update"), false);
+    assert.match(
+      String(plannerDenialReason("orchestrator_task_update", {})),
+      /is not on the Planner allowlist/,
+    );
   });
 
   test("name helpers classify the Pi tool surface", () => {

@@ -21,14 +21,24 @@ export interface OptionalToolFactories {
   readonly askUserQuestion: () => ToolDefinition;
 }
 
-/** Load-time registration of the conflict-free orchestration-only tool. */
+/**
+ * Load-time registration of the conflict-free orchestration tools: the
+ * handoff tool plus any `extra` load-time tools (WP-10 passes the task
+ * update tool here). Every registered name is claimed as owned so the
+ * visibility layer (Planner hiding) and hooks see a consistent set.
+ */
 export function registerLoadTimeTools(
   pi: ExtensionAPI,
   runtime: SessionRuntime,
   handoffTool: ToolDefinition,
+  extra: readonly ToolDefinition[] = [],
 ): void {
   pi.registerTool(handoffTool);
   runtime.ownedTools.add("orchestrator_handoff");
+  for (const tool of extra) {
+    pi.registerTool(tool);
+    runtime.ownedTools.add(tool.name);
+  }
 }
 
 /**
