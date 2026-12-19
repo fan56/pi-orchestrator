@@ -10,7 +10,7 @@
  * `pi.sendMessage(..., { deliverAs: "steer" })` (call shape locked by the
  * compatibility line — never add `triggerTurn` here).
  *
- * With `tasks`, the validated DAG opens a serial task run
+ * With `tasks` (2 or more entries), the validated DAG opens a serial task run
  * (`runtime.taskRun = startTaskRun(...)`), is persisted to
  * `plan-<round>.tasks.json`, and the steer notice becomes the executor tail
  * notice with the task graph. Validation failures return `isError` before
@@ -223,11 +223,12 @@ export async function commitHandoff(
 
   // Structured task graph (sync-v2 §4.7): validated statically before anything
   // is committed, so a malformed DAG consumes no review round and writes no
-  // entry. A missing `tasks` array (or a single task) keeps the plain serial
-  // path — `validatePlanTasks` only demands `dependencyAnalysis` for 2+ tasks.
+  // entry. A missing `tasks` array — or a single task — degrades to the plain
+  // serial loop (no validation, no task run, no artifact, plain handoff
+  // notice): simple plans must not cost the Executor extra tool calls.
   const tasks = input.tasks;
   let taskOrder: readonly string[] = [];
-  if (tasks !== undefined && tasks.length > 0) {
+  if (tasks !== undefined && tasks.length >= 2) {
     const validation = validatePlanTasks(tasks, {
       dependencyAnalysis: input.dependencyAnalysis,
       requireDependencyAnalysis: true,
@@ -237,7 +238,7 @@ export async function commitHandoff(
     }
     taskOrder = validation.order;
   }
-  const hasTasks = tasks !== undefined && tasks.length > 0;
+  const hasTasks = tasks !== undefined && tasks.length >= 2;
 
   const truncated = plan.length > PLAN_MAX_CHARS;
   const storedPlan = truncated ? plan.slice(0, PLAN_MAX_CHARS) : plan;

@@ -260,9 +260,10 @@ describe("orchestrator_handoff task graph", () => {
     const h = makeHarness();
     const dangling = [
       { id: "a", title: "A", instruction: "Work a.", verify: "ls a", dependsOn: ["ghost"], writes: ["a.txt"] },
+      { id: "b", title: "B", instruction: "Work b.", verify: "ls b", dependsOn: ["a"], writes: ["b.txt"] },
     ];
 
-    const result = await h.execute({ plan: PLAN, tasks: dangling });
+    const result = await h.execute({ plan: PLAN, tasks: dangling, dependencyAnalysis: DIAMOND_ANALYSIS });
 
     assert.equal(result.isError, true);
     assert.ok(textOf(result).includes('unknown task "ghost"'));
@@ -276,9 +277,10 @@ describe("orchestrator_handoff task graph", () => {
     const h = makeHarness();
     const selfDep = [
       { id: "a", title: "A", instruction: "Work a.", verify: "ls a", dependsOn: ["a"], writes: ["a.txt"] },
+      { id: "b", title: "B", instruction: "Work b.", verify: "ls b", dependsOn: ["a"], writes: ["b.txt"] },
     ];
 
-    const result = await h.execute({ plan: PLAN, tasks: selfDep });
+    const result = await h.execute({ plan: PLAN, tasks: selfDep, dependencyAnalysis: DIAMOND_ANALYSIS });
 
     assert.equal(result.isError, true);
     assert.ok(textOf(result).includes('cannot depend on itself'));
@@ -330,6 +332,26 @@ describe("orchestrator_handoff task graph", () => {
     assert.equal(result.isError, true);
     assert.ok(textOf(result).includes("dependencyAnalysis must be non-empty"));
     assert.equal(roleEntryCount(h.branch), 1);
+  });
+
+  test("a single task degrades to the plain serial path", async () => {
+    const h = makeHarness();
+    const single = [
+      { id: "a", title: "A", instruction: "Work a.", verify: "ls a", dependsOn: [], writes: ["a.txt"] },
+    ];
+
+    const result = await h.execute({ plan: PLAN, tasks: single, dependencyAnalysis: DIAMOND_ANALYSIS });
+
+    assert.notEqual(result.isError, true);
+    assert.equal(textOf(result).includes("Tasks:"), false);
+    assert.equal(h.runtime.taskRun, null);
+    assert.equal(existsSync(artifactPath(h.sessionId, 0)), false);
+    // Notice identical to the pre-tasks behavior; no extra executor tool calls.
+    assert.equal(h.notices.length, 1);
+    assert.equal(h.notices[0]!.message.content, NOTICES.handoff);
+    assert.equal(h.notices[0]!.options.deliverAs, "steer");
+    assert.equal(roleEntryCount(h.branch), 2);
+    assert.equal(h.runtime.getState().role, "executor");
   });
 });
 
