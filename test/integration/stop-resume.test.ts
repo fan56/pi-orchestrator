@@ -40,6 +40,7 @@ import {
   type SessionRuntime,
 } from "../../src/runtime/session-runtime.ts";
 import { ENTRY_ROLE } from "../../src/core/types.ts";
+import { startTaskRun } from "../../src/core/task-ledger.ts";
 import { ConfigStore } from "../../src/infra/config-store.ts";
 import { createHandoffTool } from "../../src/tools/handoff.ts";
 import { registerLoadTimeTools } from "../../src/tools/registry.ts";
@@ -472,6 +473,80 @@ test("an off during an inactive session's streaming run lands without writing an
     assert.equal(offEntries.length, 0, "no prev:null off entry for an inactive session");
     assert.equal(boundary.entries.length, 0, "the boundary returns no entries");
     assert.equal(boundary.continue, false);
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// N3: state-cleanup symmetry for the model-changed write points
+// ---------------------------------------------------------------------------
+
+test("before_agent_start model-changed clears the task ledger and the staged abort-resume marker", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness);
+    await harness.dispatchBeforeAgentStart("user", "open the plan");
+    // Stage exactly the two fields the write point must clear: a live task
+    // ledger and a Stop-recovery marker (as if a Stop had happened before).
+    runtime.taskRun = startTaskRun(
+      [{ id: "t-1", dependsOn: [], writes: [], title: "T", instruction: "do it", verify: "true" }],
+      ["t-1"],
+      1,
+    );
+    runtime.pendingAbortResume = { kind: "planner-review" };
+
+    // Switch to a physical model WITHOUT model_select (a host restore): the
+    // harness's selected model is set directly, so no model_select event
+    // fires and the switch only becomes visible to before_agent_start.
+    const physical: MockModel = {
+      provider: "phys-prov",
+      id: "phys-model-2",
+      name: "Physical Model Two",
+      api: "openai-completions",
+      contextWindow: 100_000,
+      maxTokens: 4_096,
+      thinking: false,
+      hasAuth: true,
+      virtual: false,
+    };
+    harness.registerModel(physical);
+    (harness as unknown as { currentModel: MockModel }).currentModel = physical;
+    await harness.dispatchBeforeAgentStart("user", "next turn on a physical model");
+
+    assert.equal(runtime.taskRun, null, "model-changed drops the ledger of the exited plan");
+    assert.equal(runtime.pendingAbortResume, null, "model-changed drops the staged marker");
+    assert.equal(
+      roleEntries(harness, "done").length,
+      0,
+      "no done(aborted) banner may be fabricated by the switch",
+    );
+    assert.equal(entryData(roleEntries(harness).at(-1)).reason, "model-changed");
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("explicit virtual-model activation (model_select) clears a staged abort-resume marker", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness);
+    await harness.dispatchBeforeAgentStart("user", "open the plan");
+    runtime.pendingAbortResume = { kind: "planner-review" };
+
+    // An explicit model_select of the virtual model takes the activate
+    // branch (the handler is not gated by the command's internalModelSwitch).
+    const virtual = harness.findModel("orchestrator", "orchestrator");
+    assert.ok(virtual !== undefined);
+    await harness.dispatchModelSelect(virtual, harness.currentModelModel, "set");
+
+    assert.equal(runtime.pendingAbortResume, null, "activation drops the staged marker");
+    assert.equal(
+      roleEntries(harness, "done").length,
+      0,
+      "no done(aborted) banner may be fabricated by the activation",
+    );
+    assert.equal(entryData(roleEntries(harness).at(-1)).reason, "activate");
   } finally {
     harness.dispose();
   }

@@ -68,3 +68,28 @@ test("resetFeatureFields clears taskRun and decisionStyle on each session event"
     assert.equal(runtime.decisionStyle, null, sessionEvent);
   }
 });
+
+// ---------------------------------------------------------------------------
+// resetSessionScopedState clears the decision hint slots and the gesture mark
+// ---------------------------------------------------------------------------
+
+test("resetSessionScopedState clears the three decision slots and the slash gesture marker", () => {
+  const runtime = createSessionRuntime();
+  runtime.taskRun = taskRunFixture();
+  runtime.decisionStyle = decisionStyleUnanswered();
+  runtime.pendingAbortResume = { kind: "planner-review" };
+  runtime.decisionReviewHint = "stale review hint";
+  runtime.decisionClassifyNotice = "stale classify notice";
+  runtime.decisionGoalHint = "stale goal hint";
+  runtime.pendingSlashSkillName = "repo-audit";
+
+  runtime.resetSessionScopedState();
+
+  assert.equal(runtime.decisionReviewHint, null);
+  assert.equal(runtime.decisionClassifyNotice, null);
+  assert.equal(runtime.decisionGoalHint, null);
+  assert.equal(runtime.pendingSlashSkillName, null);
+  assert.equal(runtime.taskRun, null);
+  assert.equal(runtime.pendingAbortResume, null);
+  assert.equal(runtime.decisionStyle, null);
+});

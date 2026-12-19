@@ -796,6 +796,13 @@ export function registerOrchestratorHooks(
     if (caller === undefined || caller === null) return;
     const messageId = promptIdentity(prompt);
     const classified = runtime.classifiedMessageIds;
+    // A2: a NEW user turn invalidates hints left over from the previous one —
+    // a hint that never met its render condition must not surface a turn later.
+    // This MUST run before the de-dup early return below: a re-presented
+    // message id skips re-classification, and leaving the slots uncleared on
+    // that path would surface the previous turn's hints in this turn's tail.
+    runtime.decisionClassifyNotice = null;
+    runtime.decisionGoalHint = null;
     if (classified.has(messageId)) return;
     classified.set(messageId, "classify");
     if (classified.size > DECISION_DEDUP_CAP) {
@@ -804,10 +811,6 @@ export function registerOrchestratorHooks(
         classified.delete(key);
       }
     }
-    // A2: a NEW user turn invalidates hints left over from the previous one —
-    // a hint that never met its render condition must not surface a turn later.
-    runtime.decisionClassifyNotice = null;
-    runtime.decisionGoalHint = null;
 
     void caller
       .classify(prompt, messageId)
@@ -925,6 +928,12 @@ export function registerOrchestratorHooks(
       }
       runtime.pendingAbortResume = null;
     }
+    // A2 (review slot): a new user turn also expires any unconsumed review
+    // hint. On non-durable hosts the Guardrail handback opens the review
+    // phase WITHOUT the settle path's `prefetchReviewHint` cycle, so a hint
+    // left over from the previous plan's review would otherwise render in
+    // this plan's guardrail review tail.
+    runtime.decisionReviewHint = null;
     // Decision layer: classify + goal-check the incoming turn. Fire-and-
     // forget — the loop's timing never depends on the decision model.
     classifyUserTurn(prompt);
@@ -1063,6 +1072,9 @@ export function registerOrchestratorHooks(
         return;
       }
       const config = runtime.getEffectiveConfig(ctx.cwd);
+      // S-2 symmetry with the before_agent_start activation: a fresh
+      // activation must not inherit a staged Stop-recovery marker.
+      runtime.pendingAbortResume = null;
       appendRole(
         ctx,
         roleData("planner", "activate", {
@@ -1116,6 +1128,15 @@ export function registerOrchestratorHooks(
     runtime.isRunning = true;
     const warning = runtime.consumeConfigWarning();
     if (warning !== null) ctx.ui.notify(warning, "warning");
+
+    // WP-14c / R3: consume the one-shot slash-skill gesture marker at the
+    // entry, BEFORE any branch. The justActivated branch returns before the
+    // direct branch below, so consuming only there would leave the marker
+    // staged past an activation turn (a `/skill:x` submitted with the very
+    // turn that activates would misfire on a later turn). Only the direct
+    // branch acts on the value; every other branch drops it.
+    const gestureSkill = runtime.pendingSlashSkillName;
+    runtime.pendingSlashSkillName = null;
 
     if (runtime.pendingOff) {
       runtime.pendingOff = false;
@@ -1195,6 +1216,11 @@ export function registerOrchestratorHooks(
     if (state.role !== null && !callbacks.isVirtualModel(ctx.model)) {
       // The model was switched away without `model_select` (e.g. a host
       // restore). Preserve history and exit read-only for this run.
+      // Symmetry with the `model_select` model-changed branch: the ledger no
+      // longer belongs to any plan, and a staged Stop-recovery marker would
+      // fabricate a banner after a later re-activation (S-1 / S-2).
+      runtime.taskRun = null;
+      runtime.pendingAbortResume = null;
       appendRole(
         ctx,
         roleData(null, "model-changed", {
@@ -1231,9 +1257,7 @@ export function registerOrchestratorHooks(
       // path when this submission's pre-expansion text was the matching
       // `/skill:<name>` gesture (recorded one-shot by the `input` listener);
       // a hand-pasted block has no matching gesture and keeps the planner
-      // flow. The gesture marker is consumed here either way.
-      const gestureSkill = runtime.pendingSlashSkillName;
-      runtime.pendingSlashSkillName = null;
+      // flow. The marker itself was already consumed at the entry above.
       // Entry order is load-bearing: the user-turn transition lands the
       // `user` entry first, then the handoff commit writes the executor
       // entry.
@@ -1751,6 +1775,11 @@ export function registerOrchestratorHooks(
       // P2-4: this closes the Executor phase, not the whole turn.
       phaseSteps: state.executorSteps,
     };
+    // A2: this handback opens the review phase WITHOUT the settle path's
+    // `prefetchReviewHint` cycle (that only runs at `agent_before_settle`),
+    // so the review slot must be dropped here — a hint left over from an
+    // earlier plan's review would otherwise render in this handback's tail.
+    runtime.decisionReviewHint = null;
     runtime.stageBoundaryTransition({
       role: "planner",
       reason,

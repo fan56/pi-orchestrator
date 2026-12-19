@@ -13,12 +13,15 @@
  */
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { createOrchestratorExtension } from "../../index.ts";
 import type { OrchestratorConfigFile } from "../../src/core/types.ts";
 import { ENTRY_ROLE, MSG_NOTICE } from "../../src/core/types.ts";
+import { tailStateOf } from "./tail-state-helpers.ts";
 import { createMockPiHarness, type MockSessionEntry, type MockPiHarness } from "./harness.ts";
 
 const PLAN = "# Plan\n## Goal\nDeliver the Layer 2 suite.\n## Steps\n1. Wire the Guardrails.\n## Verification\n- Green integration tests.";
@@ -418,6 +421,110 @@ test("executorStepCap returns control to Planner with a progress notice", async 
 
     assert.equal(harness.setActiveToolsCallCount, 0);
   } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// N2(b): a stale review hint must not reach the next plan's Guardrail review
+// ---------------------------------------------------------------------------
+
+const PLAN_B =
+  "# Plan B\n## Goal\nSecond, unrelated work.\n## Steps\n1. Do the other work.\n## Verification\n- Green.";
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A classify/goal/review answer set shaped like pi-ai's classify() output. */
+function decisionAnswer(answers: Record<string, unknown>): unknown {
+  return {
+    api: "typesafe-system-one",
+    provider: "typesafe",
+    model: "jev-latest",
+    answers,
+    stopReason: "stop",
+    timestamp: 0,
+  };
+}
+
+test("a stale review hint from the previous plan never reaches the next plan's Guardrail review (non-durable turn_end)", async () => {
+  const { harness } = setup();
+  // Pin the decision telemetry home to a temp dir for this test only (the
+  // log resolves its home lazily, once per process).
+  const decisionHome = mkdtempSync(join(tmpdir(), "pi-orch-guard-decision-"));
+  const previousDecisionHome = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = decisionHome;
+  try {
+    patchConfig(harness, {
+      toolFailThreshold: 1,
+      decisionEnabled: true,
+      decisionReview: true,
+      decisionTimeoutMs: 5000,
+    });
+    harness.injectClassifierForTest({
+      findOfType: () => ({ id: "jev-latest", provider: "typesafe" }) as never,
+      classify: async () =>
+        decisionAnswer({ verdict: { type: "choice", choice: "send_back", confidence: 0.8 } }),
+    });
+
+    await harness.dispatchSessionStart();
+    await activate(harness);
+
+    // Plan A: a full round whose settle-path review parks a hint in the slot.
+    await harness.dispatchBeforeAgentStart("user", "first plan please");
+    await harness.dispatchAgentStart();
+    await harness.dispatchTurnStart();
+    await handoff(harness);
+    await harness.dispatchTurnEnd({ outcome: "completed", turnIndex: 0 });
+    await harness.dispatchAgentStart();
+    await harness.dispatchTurnStart();
+    await harness.dispatchMessageEnd({
+      role: "assistant",
+      stopReason: "stop",
+      timestamp: new Date().toISOString(),
+      content: [{ type: "text", text: "Done: built and verified." }],
+    });
+    await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
+    await sleep(120);
+    const planATail = await tailStateOf(harness);
+    assert.ok(
+      planATail.includes("Decision layer reviewed the executor's report"),
+      "sanity: plan A's review hint is parked in the review tail",
+    );
+
+    // Plan A ends; the next user turn opens plan B.
+    await harness.dispatchBeforeAgentStart("user", "second, unrelated plan");
+    await harness.dispatchAgentStart();
+    await harness.dispatchTurnStart();
+    await handoff(harness, PLAN_B);
+    await harness.dispatchTurnEnd({ outcome: "completed", turnIndex: 1 });
+    await harness.dispatchAgentStart();
+    await harness.dispatchTurnStart();
+    // One executor failure trips toolFailThreshold=1 at turn_end: the
+    // non-durable Guardrail handback opens the review phase WITHOUT the
+    // settle path's prefetchReviewHint cycle.
+    await harness.dispatchToolExecutionEnd({
+      toolCallId: "fail-b-1",
+      toolName: "bash",
+      result: { content: [{ type: "text", text: "boom" }] },
+      isError: true,
+    });
+    const handback = await harness.dispatchTurnEnd({ outcome: "completed", turnIndex: 1 });
+    assert.equal((handback.entries[0]?.data as { reason?: string } | undefined)?.reason, "tool-failures");
+    assert.equal(handback.continue, true);
+
+    const planBTail = await tailStateOf(harness);
+    assert.equal(
+      planBTail.includes("Decision layer reviewed the executor's report"),
+      false,
+      "plan A's review hint must not leak into plan B's guardrail review tail",
+    );
+  } finally {
+    process.env.PI_CODING_AGENT_DIR = previousDecisionHome;
+    try {
+      rmSync(decisionHome, { recursive: true, force: true });
+    } catch {
+      // Non-fatal.
+    }
     harness.dispose();
   }
 });

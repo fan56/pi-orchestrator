@@ -52,8 +52,10 @@ interface Setup {
 /**
  * Real hooks + own runtime. `withCommitCallback=false` omits `commitHandoff`
  * to prove the direct path is skipped when the callback is missing.
+ * `refuseCommit=true` injects a callback whose commit reports an error, so
+ * the refused-commit warning path is observable.
  */
-async function setup(withCommitCallback = true): Promise<Setup> {
+async function setup(withCommitCallback = true, refuseCommit = false): Promise<Setup> {
   const harness = createMockPiHarness();
   const runtime = createSessionRuntime({ configStore: new ConfigStore(harness.configPath) });
   registerInitialVirtualModel(harness.pi, runtime);
@@ -75,8 +77,13 @@ async function setup(withCommitCallback = true): Promise<Setup> {
       ? {
           // Mirrors the index.ts injection, including the options passthrough
           // (B-1: the direct path commits with `{ notify: false }`).
-          commitHandoff: (ctx, input, options) =>
-            commitHandoff(harness.pi, runtime, ctx, input, options),
+          commitHandoff: refuseCommit
+            ? async () =>
+                ({
+                  isError: true,
+                  details: { error: "injected refusal" },
+                }) as never
+            : (ctx, input, options) => commitHandoff(harness.pi, runtime, ctx, input, options),
         }
       : {}),
   });
@@ -423,6 +430,68 @@ test("a /skill: gesture after a Stop-interrupted executor run goes direct (C-2)"
       "the post-transition planner first pass goes direct instead of degrading to planning",
     );
     assert.equal(runtime.getState().role, "executor");
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Gesture lifecycle: the marker is consumed at the before_agent_start entry
+// ---------------------------------------------------------------------------
+
+test("a /skill: gesture consumed by the just-activated turn leaves no stale marker", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    // Host-restore shape: the session starts with the virtual model already
+    // selected and the session never activated (role stays null), so the
+    // first user turn takes the justActivated branch.
+    const virtual = harness.findModel("orchestrator", "orchestrator");
+    assert.ok(virtual !== undefined);
+    (harness as unknown as { currentModel: MockModel }).currentModel = virtual;
+
+    // The gesture arrives as idle input BEFORE the activation turn.
+    await harness.dispatchInput({ text: "/skill:repo-audit", source: "interactive" });
+    assert.equal(runtime.pendingSlashSkillName, "repo-audit");
+
+    // The just-activated turn consumes the marker at the entry — the
+    // justActivated branch returns before the direct branch, so consuming
+    // only there would leave the marker staged for a later turn.
+    await harness.dispatchBeforeAgentStart("user", SKILL_TEXT);
+
+    assert.equal(
+      runtime.pendingSlashSkillName,
+      null,
+      "the activation turn must consume the slash gesture marker",
+    );
+    assert.equal(roleEntries(harness, "handoff").length, 0, "no direct handoff on activation");
+    assert.equal(entryData(roleEntries(harness).at(-1)).reason, "activate");
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// C-2 follow-up: a refused direct commit warns once and keeps the planner flow
+// ---------------------------------------------------------------------------
+
+test("a refused direct commit warns once and keeps the normal planner flow", async () => {
+  const { harness } = await setup(true, true);
+  try {
+    await activate(harness);
+    await harness.dispatchBeforeAgentStart("user", "hello");
+    await harness.dispatchAgentSettled();
+    await harness.dispatchInput({ text: "/skill:repo-audit", source: "interactive" });
+    await harness.dispatchBeforeAgentStart("user", SKILL_TEXT);
+
+    const warning = harness.notifications.find(
+      (notice) =>
+        notice.type === "warning" &&
+        notice.message.includes("Slash-skill direct run refused") &&
+        notice.message.includes("injected refusal"),
+    );
+    assert.ok(warning !== undefined, "the refused commit must warn once with the refusal reason");
+    assert.equal(roleEntries(harness, "handoff").length, 0, "the refused commit writes no handoff entry");
+    assert.equal(entryData(roleEntries(harness).at(-1)).reason, "user", "the planner flow keeps the user transition");
   } finally {
     harness.dispose();
   }

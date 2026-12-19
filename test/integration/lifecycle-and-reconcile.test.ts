@@ -7,7 +7,9 @@
  */
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { createOrchestratorExtension } from "../../index.ts";
@@ -485,6 +487,71 @@ test("/tree switching and compaction rebuild the same deterministic state", asyn
     assert.match(await rolePrompt(harness), /<orchestrator-state role="executor"/);
     assert.equal(harness.setActiveToolsCallCount, 0);
   } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// N2(a): a re-presented prompt (de-dup hit) must still expire the previous
+// turn's decision hint slots
+// ---------------------------------------------------------------------------
+
+const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("a re-presented prompt (same message id) still expires the previous turn's classify hint", async () => {
+  const harness = setup({ cwd: "/repo" });
+  // Pin the decision telemetry home to a temp dir for this test only (the
+  // log resolves its home lazily, once per process).
+  const decisionHome = mkdtempSync(join(tmpdir(), "pi-orch-lifecycle-decision-"));
+  const previousDecisionHome = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = decisionHome;
+  try {
+    patchConfig(harness, {
+      decisionEnabled: true,
+      decisionClassify: true,
+      decisionTimeoutMs: 5000,
+    });
+    harness.injectClassifierForTest({
+      findOfType: () => ({ id: "jev-latest", provider: "typesafe" }) as never,
+      classify: async () => ({
+        api: "typesafe-system-one",
+        provider: "typesafe",
+        model: "jev-latest",
+        answers: { kind: { type: "choice", choice: "request", confidence: 0.9 } },
+        stopReason: "stop",
+        timestamp: 0,
+      }),
+    });
+
+    await harness.dispatchSessionStart();
+    await activate(harness);
+
+    // Turn 1 parks the classify notice in the slot.
+    await harness.dispatchBeforeAgentStart("user", "identical text");
+    await sleepMs(120);
+    const tail1 = await tailStateOf(harness);
+    assert.ok(
+      tail1.includes("Decision layer classified this message"),
+      "sanity: turn 1 parked the classify notice in the planning tail",
+    );
+
+    // Turn 2 re-presents the SAME text: the message id is a de-dup hit, but
+    // the new user turn must still expire the previous turn's hint before
+    // the early return skips re-classification.
+    await harness.dispatchBeforeAgentStart("user", "identical text");
+    const tail2 = await tailStateOf(harness);
+    assert.equal(
+      tail2.includes("Decision layer classified this message"),
+      false,
+      "a de-dup-skipped user turn must still clear the stale classify hint",
+    );
+  } finally {
+    process.env.PI_CODING_AGENT_DIR = previousDecisionHome;
+    try {
+      rmSync(decisionHome, { recursive: true, force: true });
+    } catch {
+      // Non-fatal.
+    }
     harness.dispose();
   }
 });
