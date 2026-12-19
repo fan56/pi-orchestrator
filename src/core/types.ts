@@ -334,6 +334,13 @@ export interface WorkspaceOverride {
   readonly executorStepCap?: number;
   readonly toolFailThreshold?: number;
   readonly maxReviewRounds?: number;
+  /** Decision-style leaf; a non-empty workspace value overrides the global one. */
+  readonly askStyle?: string;
+  /**
+   * Extra planner tools; key presence replaces the global list, so an explicit
+   * `[]` clears the inherited extras.
+   */
+  readonly plannerExtraTools?: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +394,18 @@ export interface OrchestratorConfigFile {
   readonly executorStepCap: number;
   readonly toolFailThreshold: number;
   readonly maxReviewRounds: number;
+  /**
+   * Decision style: `''` = unconfigured (asked once before the first handoff
+   * and written back to the global layer), `'none'` = the agent decides
+   * everything, any other value = a category the user must sign off on.
+   * Optional so a pre-WP-06 file still parses; `undefined` behaves as `''`.
+   */
+  readonly askStyle?: string;
+  /**
+   * Extra tool names appended to the planner's built-in list. Optional so a
+   * pre-WP-06 file still parses; `undefined` behaves as `[]`.
+   */
+  readonly plannerExtraTools?: readonly string[];
   readonly workspaces: Readonly<Record<string, WorkspaceOverride>>;
   /**
    * Named combinations exposed as `orchestrator-<name>` virtual models.

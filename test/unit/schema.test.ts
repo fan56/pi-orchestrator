@@ -577,3 +577,50 @@ test("isConfigRoutingValid enforces the planner/executor separation rules", () =
   );
   assert.equal(isConfigRoutingValid(DEFAULT_ORCHESTRATOR_CONFIG), false);
 });
+
+// ---------------------------------------------------------------------------
+// 8. WP-06 extra config leaves (askStyle / plannerExtraTools)
+// ---------------------------------------------------------------------------
+
+test("WP-06 leaves parse on overrides and reject illegal values strictly", () => {
+  // asWorkspaceOverride accepts the two new leaves, including '' and [].
+  assert.deepEqual(asWorkspaceOverride({ askStyle: "none", plannerExtraTools: ["ctx7"] }), {
+    askStyle: "none",
+    plannerExtraTools: ["ctx7"],
+  });
+  assert.deepEqual(asWorkspaceOverride({ askStyle: "", plannerExtraTools: [] }), {
+    askStyle: "",
+    plannerExtraTools: [],
+  });
+  assert.equal(asWorkspaceOverride({ askStyle: 1 }), null);
+  assert.equal(asWorkspaceOverride({ plannerExtraTools: ["ok", 3] }), null);
+  assert.equal(asWorkspaceOverride({ plannerExtraTools: "read" }), null);
+
+  // Strict whole-file guard: legal values pass, present-but-illegal rejects.
+  const legal = parseOrchestratorConfigFile(
+    withFields(validConfig(), { askStyle: "none", plannerExtraTools: ["ctx7"] }),
+  );
+  assert.ok(legal);
+  assert.equal(legal.askStyle, "none");
+  assert.deepEqual(legal.plannerExtraTools, ["ctx7"]);
+  assert.equal(parseOrchestratorConfigFile(withFields(validConfig(), { askStyle: 42 })), null);
+  assert.equal(
+    parseOrchestratorConfigFile(withFields(validConfig(), { plannerExtraTools: [7] })),
+    null,
+  );
+
+  // Absent keys behave as the defaults on a pre-WP-06 file (strict + normalize).
+  const absent = parseOrchestratorConfigFile(validConfig());
+  assert.ok(absent);
+  assert.equal(absent.askStyle, "");
+  assert.deepEqual(absent.plannerExtraTools, []);
+  const normalized = normalizeOrchestratorConfigFile(validConfig());
+  assert.equal(normalized.askStyle, "");
+  assert.deepEqual(normalized.plannerExtraTools, []);
+  assert.equal(normalizeOrchestratorConfigFile(withFields(validConfig(), { askStyle: 42 })).askStyle, "");
+  assert.deepEqual(
+    normalizeOrchestratorConfigFile(withFields(validConfig(), { plannerExtraTools: [7] }))
+      .plannerExtraTools,
+    [],
+  );
+});

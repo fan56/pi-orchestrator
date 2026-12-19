@@ -55,6 +55,8 @@ export interface ConfigFieldSources {
   readonly executorStepCap: ConfigFieldSource;
   readonly toolFailThreshold: ConfigFieldSource;
   readonly maxReviewRounds: ConfigFieldSource;
+  readonly askStyle: ConfigFieldSource;
+  readonly plannerExtraTools: ConfigFieldSource;
 }
 
 /**
@@ -69,6 +71,10 @@ export interface EffectiveConfig {
   readonly executorStepCap: number;
   readonly toolFailThreshold: number;
   readonly maxReviewRounds: number;
+  /** `''` = unconfigured; a non-empty workspace value overrides the global one. */
+  readonly askStyle: string;
+  /** Extra planner tools; a workspace key replaces the global list (`[]` clears). */
+  readonly plannerExtraTools: readonly string[];
   /** Named combos from the global layer (never workspace-overridden). */
   readonly combos: Readonly<Record<string, ComboConfig>>;
   readonly quotaEnabled: boolean;
@@ -161,6 +167,15 @@ export function resolveEffectiveConfig(
   const planner = mergeRoute(file.planner, override?.planner);
   const executor = mergeRoute(file.executor, override?.executor);
 
+  // askStyle: a non-empty workspace value wins; an empty string is treated as
+  // unconfigured so the global layer keeps supplying the leaf.
+  const workspaceAskStyle = override?.askStyle;
+  const workspaceAskStyleWins = workspaceAskStyle !== undefined && workspaceAskStyle !== "";
+  const askStyle = workspaceAskStyleWins ? workspaceAskStyle : (file.askStyle ?? "");
+  // plannerExtraTools: key presence replaces the global list, so an explicit
+  // workspace `[]` clears the inherited extras.
+  const plannerExtraTools = override?.plannerExtraTools ?? file.plannerExtraTools ?? [];
+
   const combos: Record<string, ComboConfig> = {};
   if (file.combos !== undefined) {
     for (const [name, combo] of Object.entries(file.combos)) {
@@ -176,6 +191,8 @@ export function resolveEffectiveConfig(
     executorStepCap: override?.executorStepCap ?? file.executorStepCap,
     toolFailThreshold: override?.toolFailThreshold ?? file.toolFailThreshold,
     maxReviewRounds: override?.maxReviewRounds ?? file.maxReviewRounds,
+    askStyle,
+    plannerExtraTools,
     combos,
     quotaEnabled: file.quotaEnabled === true,
     muteIntermediateText: file.muteIntermediateText !== false,
@@ -199,6 +216,8 @@ export function resolveEffectiveConfig(
       executorStepCap: override?.executorStepCap !== undefined ? "workspace" : "global",
       toolFailThreshold: override?.toolFailThreshold !== undefined ? "workspace" : "global",
       maxReviewRounds: override?.maxReviewRounds !== undefined ? "workspace" : "global",
+      askStyle: workspaceAskStyleWins ? "workspace" : "global",
+      plannerExtraTools: override?.plannerExtraTools !== undefined ? "workspace" : "global",
     },
   };
 }
@@ -385,6 +404,10 @@ export interface ConfigPatch {
   readonly executorStepCap?: number | null;
   readonly toolFailThreshold?: number | null;
   readonly maxReviewRounds?: number | null;
+  /** Decision-style leaf; `null` reverts to the built-in default (`''`). */
+  readonly askStyle?: string | null;
+  /** Extra planner tools; `[]` = explicit clear, `null` = revert to `[]` default. */
+  readonly plannerExtraTools?: readonly string[] | null;
   /** Global-only 0.2.0 leaves; workspace patches ignore them. */
   readonly quotaEnabled?: boolean | null;
   /** Global-only 0.2.1 leaf: mute native assistant bodies while active. */
@@ -414,6 +437,8 @@ interface MutableOverride {
   executorStepCap?: number;
   toolFailThreshold?: number;
   maxReviewRounds?: number;
+  askStyle?: string;
+  plannerExtraTools?: readonly string[];
 }
 
 const NUMBER_PATCH_KEYS = ["executorStepCap", "toolFailThreshold", "maxReviewRounds"] as const;
@@ -446,6 +471,17 @@ const DECISION_GLOBAL_DEFAULTS = {
   decisionLogRetentionDays: DECISION_LOG_RETENTION_DAYS.default,
 } as const;
 
+/** Defaults for the WP-06 leaves on a file that predates them. */
+const EXTRA_LEAF_DEFAULTS = {
+  askStyle: "",
+  plannerExtraTools: [] as readonly string[],
+} as const;
+
+/** Element-wise string-list equality (reference-independent, `[]` == `[]`). */
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
 function mutableOverrideOf(override: WorkspaceOverride | undefined): MutableOverride {
   const out: MutableOverride = {};
   if (override === undefined) return out;
@@ -462,6 +498,8 @@ function mutableOverrideOf(override: WorkspaceOverride | undefined): MutableOver
   for (const key of NUMBER_PATCH_KEYS) {
     if (override[key] !== undefined) out[key] = override[key];
   }
+  if (override.askStyle !== undefined) out.askStyle = override.askStyle;
+  if (override.plannerExtraTools !== undefined) out.plannerExtraTools = override.plannerExtraTools;
   return out;
 }
 
@@ -502,6 +540,23 @@ function pruneOverride(
     const value = override[key];
     if (value !== undefined && value !== global[key]) out[key] = value;
   }
+  // WP-06 leaves: the explicit `[]` clear survives pruning because it differs
+  // from a non-empty global list (element-wise compare, never `Object.is`).
+  if (
+    override.askStyle !== undefined &&
+    override.askStyle !== (global.askStyle ?? EXTRA_LEAF_DEFAULTS.askStyle)
+  ) {
+    out.askStyle = override.askStyle;
+  }
+  if (
+    override.plannerExtraTools !== undefined &&
+    !sameStringList(
+      override.plannerExtraTools,
+      global.plannerExtraTools ?? EXTRA_LEAF_DEFAULTS.plannerExtraTools,
+    )
+  ) {
+    out.plannerExtraTools = override.plannerExtraTools;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -519,6 +574,26 @@ function globalNumberWithPatch(base: number, patch: number | null | undefined, f
   if (patch === undefined) return base;
   if (patch === null) return fallback;
   return patch;
+}
+
+function globalStringWithPatch(
+  base: string | undefined,
+  patch: string | null | undefined,
+  fallback: string,
+): string {
+  if (patch === undefined) return base ?? fallback;
+  if (patch === null) return fallback;
+  return patch;
+}
+
+function globalStringListWithPatch(
+  base: readonly string[] | undefined,
+  patch: readonly string[] | null | undefined,
+  fallback: readonly string[],
+): readonly string[] {
+  if (patch === undefined) return base ?? fallback;
+  if (patch === null) return fallback;
+  return [...patch];
 }
 
 /**
@@ -617,6 +692,14 @@ export function applyScopePatch(
         patch.maxReviewRounds,
         MAX_REVIEW_ROUNDS.default,
       ),
+      // WP-06 leaves: null restores the built-in default, undefined keeps the
+      // file value (a pre-WP-06 file behaves as `''` / `[]`), a value wins.
+      askStyle: globalStringWithPatch(file.askStyle, patch.askStyle, EXTRA_LEAF_DEFAULTS.askStyle),
+      plannerExtraTools: globalStringListWithPatch(
+        file.plannerExtraTools,
+        patch.plannerExtraTools,
+        EXTRA_LEAF_DEFAULTS.plannerExtraTools,
+      ),
       workspaces,
       combos: file.combos,
       // 0.2.0 global-only leaves: null restores the built-in default,
@@ -658,6 +741,16 @@ export function applyScopePatch(
     if (value === undefined) continue;
     if (value === null) delete edited[field];
     else edited[field] = value;
+  }
+  // WP-06 leaves: `null` deletes the override leaf (revert to global); an
+  // explicit `[]` for plannerExtraTools is a real value (clear the extras).
+  if (patch.askStyle !== undefined) {
+    if (patch.askStyle === null) delete edited.askStyle;
+    else edited.askStyle = patch.askStyle;
+  }
+  if (patch.plannerExtraTools !== undefined) {
+    if (patch.plannerExtraTools === null) delete edited.plannerExtraTools;
+    else edited.plannerExtraTools = [...patch.plannerExtraTools];
   }
 
   const kept = pruneOverride(edited, file);
