@@ -426,6 +426,23 @@ function guardrailAtTurnEnd(durableHost: boolean): boolean {
   return !durableHost;
 }
 
+/**
+ * C-05c (design §3.1 rule 6, v4): whether a busy-time input has reached the
+ * request context — some `user` message whose full text equals the marker's
+ * text exactly. Slash-prefixed inputs are expanded by the host before they
+ * reach a request, so they never match and never clear here; their markers
+ * are cleared at the lifecycle points only (design §3.1 rule 6).
+ */
+function inputReachedContext(messages: unknown, marker: { readonly text: string }): boolean {
+  if (!Array.isArray(messages)) return false;
+  for (const message of messages) {
+    const record = asRecord(message);
+    if (record === null || read(record, "role") !== "user") continue;
+    if (contentText(read(record, "content")) === marker.text) return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Wiring
 // ---------------------------------------------------------------------------
@@ -831,12 +848,11 @@ export function registerOrchestratorHooks(
   pi.on("before_agent_start", async (event, ctx) => {
     reconcile(ctx);
     // Design §3.1 rule 1: the normal start path claims the run chain. Any
-    // pending busy-time input is consumed here — this run's prompt IS that
+    // pending busy-time marker is dropped here — this run's prompt IS that
     // input, and the `user` entry below is written by the shared transition.
     runtime.chainActive = true;
     runtime.runStarted = true;
     runtime.pendingRunInput = null;
-    runtime.carriedRunInput = null;
     runtime.isRunning = true;
     const warning = runtime.consumeConfigWarning();
     if (warning !== null) ctx.ui.notify(warning, "warning");
@@ -932,43 +948,27 @@ export function registerOrchestratorHooks(
   /**
    * Idempotent "make sure this run started" path for runs that never saw
    * `before_agent_start` — durable busy-time queued inputs, settle
-   * continuations and restart resumes all fire `agent_start` only. Runs
-   * started the normal way return right after the `chainActive` claim, so
-   * stable output stays byte-for-byte identical. Synchronous by design: no
-   * await, and no entry I/O except the shared user-turn transition.
+   * continuations, retry/overflow continuations and restart resumes all fire
+   * `agent_start` only. Runs started the normal way return right after the
+   * `chainActive` claim, so stable output stays byte-for-byte identical.
+   *
+   * C-05c (design §3.1 rule 3, v4): the compensation NEVER writes an entry
+   * and never runs the user-turn transition — a busy-time input keeps the
+   * current role on both hosts, which is exactly the 0.2.1 stable behaviour
+   * (review F-1 / F-8). It only reconciles once and claims `isRunning`, and
+   * marks the segment as announced (F-3). Returns whether the compensation
+   * actually ran, so `context_with_system` / `turn_start` only reconcile
+   * themselves when it did not (F-7). Synchronous by design: no await, no
+   * entry I/O.
    */
-  function ensureRunStarted(ctx: ExtensionContext, options: { carried?: boolean } = {}): void {
-    const allowCarried = options.carried !== false;
+  function ensureRunStarted(ctx: ExtensionContext): boolean {
     runtime.chainActive = true;
-    if (runtime.runStarted) return;
+    runtime.segmentAnnounced = true;
+    if (runtime.runStarted) return false;
     runtime.runStarted = true;
     reconcile(ctx);
     runtime.isRunning = true;
-    // Rule 6: this segment is the orchestration's own continuation, so a
-    // busy-time marker left over from the steer the previous segment already
-    // digested is dropped — never written as a `user` entry.
-    if (runtime.ownContinuationPending) {
-      runtime.pendingRunInput = null;
-      runtime.ownContinuationPending = false;
-      return;
-    }
-    const input =
-      runtime.pendingRunInput !== null
-        ? runtime.pendingRunInput
-        : allowCarried
-          ? runtime.carriedRunInput
-          : null;
-    if (input === null) return;
-    // Rule 7: pendingOff landing, activation and the model guard stay OUT of
-    // the compensation path (they need await or risky ordering). Without the
-    // transition no entry is written and the marker keeps its slot.
-    if (runtime.pendingOff || runtime.getState().role === null) return;
-    applyUserTurnTransition(ctx, input.text);
-    if (runtime.pendingRunInput === input) {
-      runtime.pendingRunInput = null;
-    } else {
-      runtime.carriedRunInput = null;
-    }
+    return true;
   }
 
   pi.on("agent_start", (_event, ctx) => {
@@ -985,14 +985,15 @@ export function registerOrchestratorHooks(
     // Pure observation (F5): this listener never rewrites input — no
     // `transform` / `handled` result, that right belongs to WP-14.
     // Extension-issued input is never a run input. Idle input (no chain)
-    // invalidates a carried input instead (§2): the user started fresh, so a
-    // settle-era leftover must not surface in some later run. Input while an
-    // off is pending (I-R7) is not a run input either.
+    // drops a stale marker instead (v4): the user started fresh, so a
+    // leftover from a chain that ended abnormally must not surface in some
+    // later run. Input while an off is pending (I-R7) is not a run input
+    // either.
     if (event.source === "extension") {
       return undefined;
     }
     if (!runtime.chainActive) {
-      runtime.carriedRunInput = null;
+      runtime.pendingRunInput = null;
       return undefined;
     }
     if (runtime.pendingOff) {
@@ -1011,15 +1012,22 @@ export function registerOrchestratorHooks(
   // -- per-request context --------------------------------------------------
 
   pi.on("context_with_system", (event, ctx): ContextEventResult => {
-    // C-05b rule 4: request-first compensation (A-1). Chain membership is
-    // required (`chainActive`): an out-of-chain auxiliary request must never
-    // write a `user` entry from a stale marker, and after a settle the chain
-    // is closed, so a carried input is consumed at `agent_start` /
-    // `turn_start` only — `carried` stays off here.
-    if (!runtime.runStarted && runtime.chainActive) {
-      ensureRunStarted(ctx, { carried: false });
+    // C-05c rule 4 (F-7): request-first compensation (A-1). Chain membership
+    // is required (`chainActive`): an out-of-chain auxiliary request must
+    // never claim the run. The compensation reconciles internally, so this
+    // handler only folds again when the compensation did NOT run.
+    const compensated =
+      !runtime.runStarted && runtime.chainActive ? ensureRunStarted(ctx) : false;
+    if (!compensated) reconcile(ctx);
+    // C-05c rule 6 (v4): once the marked busy-time input has entered a
+    // request context it is consumed — clear the marker so neither the
+    // durable settle guard nor any later logic can act on it again (F-8 /
+    // F-4). Slash-prefixed inputs never match by text (the host expands
+    // them), so their markers only clear at the lifecycle points.
+    const marker = runtime.pendingRunInput;
+    if (marker !== null && inputReachedContext(event.messages, marker)) {
+      runtime.pendingRunInput = null;
     }
-    reconcile(ctx);
     const state = runtime.getState();
     const hiddenTools = computeHiddenToolNames({
       ownedTools: runtime.ownedTools,
@@ -1077,11 +1085,10 @@ export function registerOrchestratorHooks(
   // -- per-step events ------------------------------------------------------
 
   pi.on("turn_start", (_event, ctx) => {
-    // C-05b rule 4: compensate BEFORE the stepRole lock, so a queued-input
-    // run's first step is locked with the freshly written `user` entry's
-    // planner role, not the stale one from the previous segment.
-    ensureRunStarted(ctx);
-    reconcile(ctx);
+    // C-05c rule 4: compensate BEFORE the stepRole lock. The compensation
+    // writes no entry (v4), so the lock simply sees the current role; only
+    // fold again here when the compensation did not already run (F-7).
+    if (!ensureRunStarted(ctx)) reconcile(ctx);
     // P0-3: lock the role for this whole step. Same-message handoffs must not
     // retroactively promote a Planner `[handoff, write]` batch to Executor.
     runtime.stepRole = runtime.getState().role;
@@ -1346,6 +1353,11 @@ export function registerOrchestratorHooks(
       reconcile(ctx);
       if (event.outcome !== "completed") return undefined;
       const state = runtime.getState();
+      // v4.1 (A-2 measured false): the guard stays on the host signal alone.
+      // The durable host silently drops busy-time inputs, so an own signal on
+      // the not-yet-in-context marker would early-exit a settle whose queue
+      // is actually empty — the chain would settle with neither review nor
+      // done after the executor's run (design §3.1 rule 6).
       if (
         state.role === null ||
         runtime.pendingOff ||
@@ -1380,17 +1392,15 @@ export function registerOrchestratorHooks(
           notes: null,
           reviewRound,
         });
-        // Rule 6: the chain continues by the orchestration's own request. The
-        // next segment's compensation must therefore drop any busy-time marker
-        // the steer already digested (no `user` entry); the budget it spends
-        // is counted here and spent by C-07.
         // C-07 (design §3.3, R2): the ONLY continue:true return point decides
         // the final review FIRST. isFinalReview reads the PRE-increment count
         // (`used + 1 >= budget`): when this upcoming continuation is the last
         // one the budget allows, the boundary still runs the review, but the
         // chain afterwards goes through the done branch with continue:false
         // and never requests a continuation the durable host would reject
-        // with `continuation limit reached (5)`.
+        // with `continuation limit reached (5)`. The next segment is
+        // compensated entry-free by design (v4): no continuation bookkeeping
+        // beyond the counter below is needed here.
         const finalRound = isFinalReview({
           used: runtime.chainContinues,
           queuedInputs: runtime.queuedInputsInChain + LATE_INPUT_RESERVE,
@@ -1400,7 +1410,6 @@ export function registerOrchestratorHooks(
           runtime.finalReview = true;
           ctx.ui.notify(FINAL_REVIEW_UI_NOTICE, "warning");
         }
-        runtime.ownContinuationPending = true;
         runtime.chainContinues += 1;
         const noticeDetails: OrchestratorNoticeDetails =
           guardrail === "tool-failures"
@@ -1535,20 +1544,19 @@ export function registerOrchestratorHooks(
   pi.on("agent_settled", async (event, ctx) => {
     reconcile(ctx);
     runtime.isRunning = false;
-    // Design §2 / §3.1 rule 6: the chain ends here. A pending busy-time input
-    // MOVES to `carriedRunInput` (the host may still turn it into a new run
-    // without `before_agent_start`) — it is never silently dropped (R4). This
-    // handler must not call resetRunTracking(): that would wipe the carried
-    // input along with the flags.
+    // Design §2 / §3.1 rule 6 (v4): the chain ends here and a pending
+    // busy-time marker is dropped with it (review F-4: no carried slot at
+    // all — the host either consumed the input or runs it itself; the
+    // orchestrator never carries it into a later run). This handler must not
+    // call resetRunTracking(): the `toolRendererEngaged` observation survives
+    // until the session lifecycle events.
     runtime.chainActive = false;
     runtime.runStarted = false;
-    runtime.ownContinuationPending = false;
     runtime.userTurnInRun = false;
     runtime.finalReview = false;
     lateInputDuringFinalReview = false;
     runtime.chainContinues = 0;
     runtime.queuedInputsInChain = 0;
-    runtime.carriedRunInput = runtime.pendingRunInput;
     runtime.pendingRunInput = null;
     runtime.cleanupTimers();
     // P1-8: an aborted run must not leave a stale stream preview on the card.
@@ -1619,6 +1627,17 @@ export function registerOrchestratorHooks(
   pi.on("agent_end", () => {
     runtime.isRunning = false;
     runtime.runStarted = false;
+    // F-3 (v4): a segment that never reached `agent_start` means `_prepareRun`
+    // threw after `before_agent_start` and no `agent_settled` will follow —
+    // close the chain here so a stale input marker cannot leak into the next
+    // input and the budget counters cannot carry a dead chain's charge.
+    if (!runtime.segmentAnnounced) {
+      runtime.chainActive = false;
+      runtime.pendingRunInput = null;
+      runtime.chainContinues = 0;
+      runtime.queuedInputsInChain = 0;
+    }
+    runtime.segmentAnnounced = false;
     runtime.stepRole = null;
     runtime.cleanupTimers();
     runtime.clearStreamPreview();

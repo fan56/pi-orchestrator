@@ -197,18 +197,24 @@ export class SessionRuntime {
   /** This run segment already ran its full start handling (start path or compensation). */
   runStarted = false;
   /**
-   * Busy-time user input inside the chain that no `before_agent_start` has
-   * consumed yet (F5). Single slot, latest wins. NOT cleared by
-   * `agent_settled` (R4): it moves to `carriedRunInput` instead.
+   * Busy-time user input inside the chain that has not reached a request
+   * context yet (v4, F5). Single slot, latest wins. It drives NO entry write
+   * (C-05c: busy-time inputs keep the current role on both hosts); its only
+   * consumer is the durable settle guard (§3.1 rule 6). Cleared when the
+   * input appears in a request context (`inputReachedContext`), at the
+   * `before_agent_start` entry, at `agent_settled`, at a prepare-failed
+   * `agent_end` (F-3), at the next idle input and on the session lifecycle
+   * events.
    */
   pendingRunInput: RunInputRecord | null = null;
-  /** Queued input the host may still hold after a settle without continuation. */
-  carriedRunInput: RunInputRecord | null = null;
   /**
-   * The orchestrator itself requested the last settle continuation, so the
-   * next segment is not a queued-input run. Set by the settle handler (C-05b).
+   * F-3 (v4): whether this run segment reached `agent_start`. Set by every
+   * `ensureRunStarted` call (the `agent_start` listener being the ordinary
+   * one). An `agent_end` without it means `_prepareRun()` threw after
+   * `before_agent_start`, so no `agent_settled` follows and the chain, a
+   * leftover input marker and the chain counters are closed right there.
    */
-  ownContinuationPending = false;
+  segmentAnnounced = false;
   /** A user-turn transition ran since the last settle (read by WP-14a Stop recovery). */
   userTurnInRun = false;
   /** Continuations the orchestrator returned within this chain (F1 / F11). */
@@ -256,15 +262,15 @@ export class SessionRuntime {
    * Unified clear for all run-chain tracking fields (design §2). Called from
    * the session lifecycle events (`session_start` / `session_tree` /
    * `session_shutdown`): a new session tree must not inherit chain state from
-   * the old one. `agent_settled` deliberately does NOT go through here — it
-   * must keep `carriedRunInput` and only clear the rest field by field.
+   * the old one. `agent_settled` deliberately does NOT go through here — the
+   * `toolRendererEngaged` observation must survive until the session ends, so
+   * it clears the rest field by field.
    */
   resetRunTracking(): void {
     this.chainActive = false;
     this.runStarted = false;
     this.pendingRunInput = null;
-    this.carriedRunInput = null;
-    this.ownContinuationPending = false;
+    this.segmentAnnounced = false;
     this.userTurnInRun = false;
     this.chainContinues = 0;
     this.queuedInputsInChain = 0;

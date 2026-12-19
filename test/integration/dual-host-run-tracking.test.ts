@@ -1,7 +1,9 @@
 /**
  * Layer 2 — run-chain tracking and busy-time input observation (design §2 /
- * §3.1 rules 1-2, §8 C-05a) plus the run-start compensation path (design
- * §3.1 rules 3-6, §8 C-05b).
+ * §3.1 rules 1-2, §8 C-05a), the run-start compensation path (§3.1 rules 3-4,
+ * §8 C-05b) and the v4 correction: the compensation never writes an entry and
+ * busy-time inputs keep the current role on both hosts (§3.1 rules 3/6, F-3,
+ * F-7, §8 C-05c).
  *
  * C-05a acceptance items:
  *
@@ -9,31 +11,53 @@
  *   I-R6  `source: "extension"` input and idle input record no marker;
  *   I-R7  input arriving while an off is pending records no marker;
  *   I-R12 after a user-turn transition `userTurnInRun` is true and
- *         `agent_settled` clears it (pending input moves to `carriedRunInput`).
+ *         `agent_settled` clears it together with the pending marker.
  *
  * C-05b acceptance items:
  *
  *   I-R2  a stable continuation segment compensates: zero new entries and
- *         `isRunning` true;
- *   I-R3  a durable queued-input run writes exactly one `user` entry
- *         (`prev: executor`) and classifies the text once;
+ *         `isRunning` true (`agent_end` precedes the settle boundary, as in
+ *         the real stable host — I-R20);
+ *   I-R3  a durable queued-input run compensates with ZERO entries, keeps
+ *         the executor role and classifies nothing (v4, F-8);
  *   I-R4  a restart-style resume compensates without writing any entry;
- *   I-R5  under both A-1 orders the queued-input run's FIRST request is
- *         already the compensated planner first pass;
  *   I-R8  a continuation after a busy-time steer writes no `user` entry;
- *   I-R9  after a settle the host restarts on the queued input: request-first
- *         does NOT compensate, the following `agent_start` does;
- *   I-R10 the `turn_start` compensation precedes the `stepRole` lock, so the
- *         queued-input run's first step is the planner;
  *   I-R11 with `agentEndPerSegment=false` (A-3 false) the next segment is
  *         still compensated.
+ *
+ * C-05c acceptance items (v4):
+ *
+ *   I-R13 durable main path, `hasPendingMessages` true and false, one case
+ *         each (v4.1: no own settle signal — the durable host silently drops
+ *         busy-time inputs): both assert the compensation writes zero
+ *         entries and the input mis-flips no role; the true case shows the
+ *         host continuation keeping the role, the false case the ordinary
+ *         review continuing, and the marker clears once the input reached a
+ *         request context;
+ *   I-R14 stable busy-time followUp: it enters the current run's context —
+ *         no `user` entry, marker cleared, `userTurnInRun` false after settle;
+ *   I-R15 (F-1) non-settle continuation with a not-yet-in-context input
+ *         writes no entry; the marker clears when the input reaches a context;
+ *   I-R16 (F-1) request-first × non-settle continuation × unentered input →
+ *         no entry, marker kept;
+ *   I-R17 (F-3) `agent_end` without `agent_start` closes the chain, drops
+ *         the marker and the chain counters; the next idle input stays idle;
+ *   I-R18 (F-7) ten requests in one segment compensate once and never
+ *         double-reconcile;
+ *   I-R19 idle input clears a stale marker; compensation under `pendingOff`
+ *         or `role === null` never throws and writes nothing;
+ *   I-R20 I-R2 uses the real stable order (agent_end → settle); the v4
+ *         invalidated cases (I-R5, I-R9, I-R10 — carried-input / compensation-
+ *         writes-entry scenarios) are deleted.
  *
  * These tests wire the REAL hooks (`registerOrchestratorHooks`) with a real
  * `SessionRuntime` the test owns, so the new run-level flags are directly
  * observable: the composition root keeps its runtime private and must not
  * grow a test seam (C-05a file list), and the harness cannot reach it either.
  * Activation drives the real `switchToVirtualModel` and the same entry
- * sequence `/orchestrator on` uses, against the mock host.
+ * sequence `/orchestrator on` uses, against the mock host. Durable is
+ * simulated through `PI_DURABLE_SESSION_ID` (the env signal `isDurableHost`
+ * reads in the real pi-durable-tui host).
  */
 
 import assert from "node:assert/strict";
@@ -43,6 +67,7 @@ import type { DecisionCallerDeps, DecisionRegistryLike } from "../../src/core/de
 import { decisionCaller } from "../../src/core/decision/caller.ts";
 import type { OrchestratorConfigFile } from "../../src/core/types.ts";
 import { ENTRY_ROLE } from "../../src/core/types.ts";
+import { PI_DURABLE_SESSION_ID_ENV } from "../../src/runtime/continuation-budget.ts";
 import { ConfigStore } from "../../src/infra/config-store.ts";
 import { registerOrchestratorHooks } from "../../src/runtime/hooks.ts";
 import {
@@ -167,6 +192,27 @@ function pendingInput(runtime: SessionRuntime): SessionRuntime["pendingRunInput"
   return runtime.pendingRunInput;
 }
 
+/** Turn the durable-host signal on/off (fresh read on every hook call). */
+function setDurable(on: boolean): void {
+  if (on) process.env[PI_DURABLE_SESSION_ID_ENV] = "run-tracking-test-session";
+  else delete process.env[PI_DURABLE_SESSION_ID_ENV];
+}
+
+/** The harness exposes `ctx.setPendingMessages` — the A-2 stand-in on the mock. */
+function setPendingMessages(harness: MockPiHarness, value: boolean): void {
+  (harness.getContext() as unknown as { setPendingMessages(value: boolean): void }).setPendingMessages(
+    value,
+  );
+}
+
+/** One request context carrying a system message plus one user text. */
+function contextWithUserText(text: string): unknown[] {
+  return [
+    { role: "system", content: "base", sections: {}, timestamp: 0 },
+    { role: "user", content: [{ type: "text", text }] },
+  ];
+}
+
 // ---------------------------------------------------------------------------
 // I-R1: stable start path writes exactly one `user` entry per turn
 // ---------------------------------------------------------------------------
@@ -253,7 +299,7 @@ test("I-R7 input during a pending off records no run marker", async () => {
 // I-R12: userTurnInRun lifecycle across the user-turn transition and settle
 // ---------------------------------------------------------------------------
 
-test("I-R12 user turn sets userTurnInRun; agent_settled clears it and carries input", async () => {
+test("I-R12 user turn sets userTurnInRun; agent_settled clears it and drops the marker", async () => {
   const { harness, runtime } = await setup();
   try {
     await activate(harness, runtime);
@@ -265,14 +311,14 @@ test("I-R12 user turn sets userTurnInRun; agent_settled clears it and carries in
     assert.equal(runtime.chainActive, true);
     assert.equal(runtime.runStarted, true);
 
-    // A busy-time input still pending at settle time moves to carriedRunInput.
+    // A busy-time input still pending at settle time is dropped with the
+    // chain (v4: there is no carried slot).
     await harness.dispatchInput({ text: "for the next run", source: "interactive" });
     await harness.dispatchAgentSettled(false);
     assert.equal(runtime.userTurnInRun, false);
     assert.equal(runtime.chainActive, false);
     assert.equal(runtime.runStarted, false);
     assert.equal(runtime.pendingRunInput, null);
-    assert.equal(runtime.carriedRunInput?.text, "for the next run");
     assert.equal(runtime.chainContinues, 0);
     assert.equal(runtime.queuedInputsInChain, 0);
   } finally {
@@ -284,7 +330,7 @@ test("I-R12 user turn sets userTurnInRun; agent_settled clears it and carries in
 // Session lifecycle events reset all run tracking (design §2 resetRunTracking)
 // ---------------------------------------------------------------------------
 
-test("session_start and session_tree reset run tracking, keeping carried input gone", async () => {
+test("session_start and session_tree reset all run tracking flags", async () => {
   const { harness, runtime } = await setup();
   try {
     await activate(harness, runtime);
@@ -297,7 +343,7 @@ test("session_start and session_tree reset run tracking, keeping carried input g
     assert.equal(runtime.chainActive, false);
     assert.equal(runtime.runStarted, false);
     assert.equal(runtime.pendingRunInput, null);
-    assert.equal(runtime.carriedRunInput, null);
+    assert.equal(runtime.segmentAnnounced, false);
     assert.equal(runtime.userTurnInRun, false);
     assert.equal(runtime.chainContinues, 0);
     assert.equal(runtime.queuedInputsInChain, 0);
@@ -305,11 +351,11 @@ test("session_start and session_tree reset run tracking, keeping carried input g
 
     // Flags set again are cleared the same way on session_start.
     runtime.chainActive = true;
-    runtime.ownContinuationPending = true;
+    runtime.segmentAnnounced = true;
     runtime.toolRendererEngaged = true;
     await harness.dispatchSessionStart();
     assert.equal(runtime.chainActive, false);
-    assert.equal(runtime.ownContinuationPending, false);
+    assert.equal(runtime.segmentAnnounced, false);
     assert.equal(runtime.toolRendererEngaged, false);
   } finally {
     harness.dispose();
@@ -335,17 +381,9 @@ function becomeExecutor(harness: MockPiHarness, runtime: SessionRuntime): void {
   runtime.applyCommittedEntry(harness.getBranch().at(-1));
 }
 
-function lastUserData(entry: MockSessionEntry | undefined): {
-  role?: unknown;
-  reason?: unknown;
-  prev?: unknown;
-} {
-  assert.ok(entry !== undefined, "expected at least one matching role entry");
-  return (entry.data ?? {}) as { role?: unknown; reason?: unknown; prev?: unknown };
-}
-
 // ---------------------------------------------------------------------------
-// I-R2: a stable continuation segment compensates without writing any entry
+// I-R2 (I-R20): a stable continuation segment compensates without writing
+// any entry — with the real stable order agent_end → settle
 // ---------------------------------------------------------------------------
 
 test("I-R2 stable continuation segment compensates: zero new entries, isRunning true", async () => {
@@ -353,12 +391,16 @@ test("I-R2 stable continuation segment compensates: zero new entries, isRunning 
   try {
     await activate(harness, runtime);
     await harness.dispatchBeforeAgentStart("user", "build it");
+    await harness.dispatchAgentStart(); // real stable order: agent_start follows the start event
     becomeExecutor(harness, runtime);
 
+    // Real stable order (I-R20): the per-segment agent_end precedes the
+    // settle boundary (agent-session.js `_handlePostAgentRun` then the
+    // boundary).
+    await harness.dispatchAgentEnd();
     const settle = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
     assert.equal(settle.continue, true, "executor settle must request the review continuation");
     assert.equal(runtime.chainContinues, 1);
-    await harness.dispatchAgentEnd(); // stable A-3: per-segment agent_end
     const branchLength = harness.getBranch().length;
 
     // The continuation run starts WITHOUT `before_agent_start` (both hosts).
@@ -375,47 +417,48 @@ test("I-R2 stable continuation segment compensates: zero new entries, isRunning 
 });
 
 // ---------------------------------------------------------------------------
-// I-R3: durable queued-input run writes exactly one user entry and classifies once
+// I-R3 (v4): a durable queued-input run compensates with ZERO entries — the
+// executor role is kept and the busy text is never classified (F-8)
 // ---------------------------------------------------------------------------
 
-test("I-R3 durable queued-input run writes one user entry (prev executor) and classifies once", async () => {
+test("I-R3 durable queued-input run compensates with zero entries and classifies nothing", async () => {
   const { harness, runtime, classifyCalls } = await setup({
     config: { decisionEnabled: true, decisionClassify: true, decisionTimeoutMs: 5000 },
     decision: true,
   });
   try {
     await activate(harness, runtime);
-    await harness.dispatchBeforeAgentStart("user", "first task");
-    const baselineClassifies = classifyCalls.count;
-    assert.equal(baselineClassifies, 1, "the first user turn is classified once");
     becomeExecutor(harness, runtime);
+    // A resumed executor run: the segment started WITHOUT before_agent_start
+    // (restart/continuation flavour), so no user turn ever ran in this chain
+    // and `userTurnInRun` is still false.
+    runtime.chainActive = true;
+    runtime.runStarted = true;
+    await harness.dispatchTurnStart(); // announce the segment (F-3 bookkeeping)
+    assert.equal(classifyCalls.count, 0, "no user turn ran, so nothing was classified");
 
     // Busy-time input queues while the executor run is still going.
-    await harness.dispatchInput({ text: "/skill:deploy now", source: "interactive" });
+    await harness.dispatchInput({ text: "deploy now please", source: "interactive" });
     assert.ok(runtime.pendingRunInput !== null);
     assert.equal(runtime.queuedInputsInChain, 1);
-
-    // The chain closes with the input still pending: it moves to carried.
-    await harness.dispatchAgentSettled(false);
-    assert.equal(runtime.carriedRunInput?.text, "/skill:deploy now");
     const usersBefore = roleEntries(harness, "user").length;
 
-    // Durable starts the queued-input run WITHOUT `before_agent_start`.
+    // The run segment ends and the host starts the queued-input run WITHOUT
+    // `before_agent_start`: the compensation must keep the executor role —
+    // zero entries, no classification (v4, F-8).
+    await harness.dispatchAgentEnd();
     await harness.startRunWithoutBeforeAgentStart();
 
-    const users = roleEntries(harness, "user");
-    assert.equal(users.length, usersBefore + 1, "the compensation writes exactly one user entry");
-    const data = lastUserData(users.at(-1));
-    assert.equal(data.role, "planner");
-    assert.equal(data.prev, "executor");
-    assert.equal(runtime.carriedRunInput, null);
+    assert.equal(
+      roleEntries(harness, "user").length,
+      usersBefore,
+      "the busy-time input writes no user entry on either host",
+    );
+    assert.equal(runtime.getState().role, "executor", "the queued-input run keeps the current role");
     assert.equal(runtime.isRunning, true);
     assert.equal(runtime.runStarted, true);
-    assert.equal(
-      classifyCalls.count - baselineClassifies,
-      1,
-      "the compensated text must be classified exactly once",
-    );
+    assert.equal(runtime.userTurnInRun, false, "the compensation is not a user-turn transition");
+    assert.equal(classifyCalls.count, 0, "the busy-time text must not be classified");
   } finally {
     harness.dispose();
   }
@@ -446,183 +489,49 @@ test("I-R4 restart-style resume compensates with no entry and no user turn", asy
     assert.equal(runtime.runStarted, true);
     assert.equal(runtime.chainActive, true);
     assert.equal(runtime.userTurnInRun, false, "no user turn without a usable input");
-    assert.equal(runtime.carriedRunInput, null);
+    assert.equal(runtime.pendingRunInput, null);
   } finally {
     harness.dispose();
   }
 });
 
 // ---------------------------------------------------------------------------
-// I-R5: both A-1 orders — the queued-input run's first request is already the
-// compensated planner first pass
-// ---------------------------------------------------------------------------
-
-for (const order of ["start-first", "request-first"] as const) {
-  test(`I-R5 ${order}: the queued-input run's first request is the planner first pass`, async () => {
-    const { harness, runtime } = await setup({ runOrder: order });
-    try {
-      await activate(harness, runtime);
-      await harness.dispatchBeforeAgentStart("user", "task one");
-      becomeExecutor(harness, runtime);
-
-      // Executor -> review continuation: the chain stays ACTIVE (durable
-      // keeps the run going without settling when inputs are queued).
-      const settle = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
-      assert.equal(settle.continue, true);
-      await harness.startRunWithoutBeforeAgentStart();
-      assert.equal(runtime.ownContinuationPending, false);
-
-      // The user queues a message during the review segment.
-      await harness.dispatchInput({ text: "change the approach", source: "interactive" });
-      assert.ok(runtime.pendingRunInput !== null);
-
-      // The review settles as done (continue:false); the host then starts the
-      // queued-input run WITHOUT settling the chain or firing agent_settled.
-      const done = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
-      assert.equal(done.continue, false);
-      assert.equal(runtime.chainActive, true, "no agent_settled: the chain carries over");
-      assert.equal(runtime.runStarted, false, "the settle finally cleared the segment");
-      assert.ok(runtime.pendingRunInput !== null, "no settle: the marker is NOT carried");
-      const usersBefore = roleEntries(harness, "user").length;
-
-      const messages = await harness.dispatchFirstRunRequest([
-        { role: "system", content: "base", sections: {}, timestamp: 0 },
-        { role: "user", content: [{ type: "text", text: "change the approach" }] },
-      ]);
-
-      // Compensation ran at the run start of THIS segment, before or during
-      // the first request: exactly one user entry, planner first pass.
-      const users = roleEntries(harness, "user");
-      assert.equal(users.length, usersBefore + 1);
-      const data = lastUserData(users.at(-1));
-      assert.equal(data.role, "planner");
-      assert.equal(data.reason, "user");
-      assert.equal(runtime.getState().role, "planner");
-      assert.equal(runtime.getState().reason, "user");
-      assert.equal(runtime.runStarted, true);
-      assert.equal(runtime.pendingRunInput, null);
-      const events = harness.emittedEvents;
-      const requestIndex = events.lastIndexOf("context_with_system");
-      const startIndex = events.lastIndexOf("agent_start");
-      assert.ok(requestIndex !== -1 && startIndex !== -1);
-      if (order === "start-first") {
-        assert.ok(startIndex < requestIndex, "agent_start precedes the request");
-      } else {
-        assert.ok(requestIndex < startIndex, "request-first: the request compensates first");
-      }
-      // The request the host built carries the role prompt section.
-      const sections = (messages[0] as { sections?: Record<string, unknown> } | undefined)?.sections;
-      assert.equal(typeof sections?.orchestrator_role, "string");
-    } finally {
-      harness.dispose();
-    }
-  });
-}
-
-// ---------------------------------------------------------------------------
-// I-R8: a continuation after a busy-time steer writes no user entry (rule 6)
+// I-R8: a continuation after a busy-time steer writes no user entry
 // ---------------------------------------------------------------------------
 
 test("I-R8 busy-time steer digested by the run: the continuation writes no user entry", async () => {
   const { harness, runtime } = await setup();
   try {
     await activate(harness, runtime);
-    await harness.dispatchBeforeAgentStart("user", "build it");
     becomeExecutor(harness, runtime);
+    // A resumed executor run: the segment started WITHOUT before_agent_start,
+    // so no user turn ever ran in this chain (`userTurnInRun` stays false).
+    runtime.chainActive = true;
+    runtime.runStarted = true;
+    await harness.dispatchTurnStart(); // announce the segment (F-3 bookkeeping)
 
     // A busy-time steer is consumed by the CURRENT run (its next generation
-    // step), so its marker is a leftover once the settle continues.
+    // step). Under v4 its marker is simply not consumed by the compensation;
+    // it clears when the text reaches a request context or the chain ends.
     await harness.dispatchInput({ text: "also add tests", source: "interactive" });
     assert.ok(runtime.pendingRunInput !== null);
+    const usersBefore = roleEntries(harness, "user").length;
 
     const settle = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
     assert.equal(settle.continue, true);
-    assert.equal(runtime.ownContinuationPending, true, "the chain continues by our own request");
+    assert.equal(runtime.chainContinues, 1);
 
     await harness.startRunWithoutBeforeAgentStart();
 
-    assert.equal(roleEntries(harness, "user").length, 1, "the steer must NOT become a user entry");
-    assert.equal(runtime.pendingRunInput, null, "the leftover marker is dropped");
-    assert.equal(runtime.ownContinuationPending, false);
-    assert.equal(runtime.chainContinues, 1);
-    assert.equal(runtime.isRunning, true);
-  } finally {
-    harness.dispose();
-  }
-});
-
-// ---------------------------------------------------------------------------
-// I-R9: settle, then the host restarts on the queued input — request-first
-// does not compensate, the following agent_start does
-// ---------------------------------------------------------------------------
-
-test("I-R9 request-first after a settle does not compensate; agent_start writes the user entry", async () => {
-  const { harness, runtime } = await setup({ runOrder: "request-first" });
-  try {
-    await activate(harness, runtime);
-    await harness.dispatchBeforeAgentStart("user", "task one");
-    becomeExecutor(harness, runtime);
-    await harness.dispatchInput({ text: "next please", source: "interactive" });
-    // The chain closes (agent_settled): the queued input moves to carried.
-    await harness.dispatchAgentSettled(false);
-    assert.equal(runtime.carriedRunInput?.text, "next please");
-    const usersBefore = roleEntries(harness, "user").length;
-
-    // A-1 request-first: the first request arrives BEFORE agent_start.
-    const messages = await harness.emitContextWithSystem([
-      { role: "user", content: [{ type: "text", text: "next please" }] },
-    ]);
     assert.equal(
       roleEntries(harness, "user").length,
       usersBefore,
-      "carried input is agent_start/turn_start-only: the request must not compensate",
+      "the steer must NOT become a user entry",
     );
-    assert.ok(runtime.carriedRunInput !== null);
-
-    await harness.dispatchAgentStart();
-
-    const users = roleEntries(harness, "user");
-    assert.equal(users.length, usersBefore + 1, "agent_start writes the user entry");
-    const data = lastUserData(users.at(-1));
-    assert.equal(data.role, "planner");
-    assert.equal(data.prev, "executor");
-    assert.equal(runtime.carriedRunInput, null);
+    assert.ok(runtime.pendingRunInput !== null, "the compensation leaves the marker alone");
+    assert.equal(runtime.userTurnInRun, false, "the compensation is not a user turn");
+    assert.equal(runtime.chainContinues, 1);
     assert.equal(runtime.isRunning, true);
-    assert.equal(runtime.getState().reason, "user");
-    // The FIRST request (built before agent_start) is the uncompensated one;
-    // the role prompt only exists again through the compensation's state.
-    assert.equal(typeof (messages as unknown[]).length, "number");
-  } finally {
-    harness.dispose();
-  }
-});
-
-// ---------------------------------------------------------------------------
-// I-R10: the turn_start compensation precedes the stepRole lock
-// ---------------------------------------------------------------------------
-
-test("I-R10 turn_start compensation precedes the stepRole lock: first step is planner", async () => {
-  const { harness, runtime } = await setup();
-  try {
-    await activate(harness, runtime);
-    await harness.dispatchBeforeAgentStart("user", "task one");
-    becomeExecutor(harness, runtime);
-    await harness.dispatchInput({ text: "queued question", source: "interactive" });
-    await harness.dispatchAgentSettled(false);
-    assert.equal(runtime.stepRole, null, "agent_settled left no step role behind");
-    const usersBefore = roleEntries(harness, "user").length;
-
-    // The queued-input run's first step starts WITHOUT any agent_start:
-    // `turn_start` must compensate BEFORE locking the step role.
-    await harness.dispatchTurnStart();
-
-    assert.equal(runtime.stepRole, "planner", "the lock must see the compensated planner role");
-    const users = roleEntries(harness, "user");
-    assert.equal(users.length, usersBefore + 1, "the compensation wrote the user entry");
-    assert.equal(lastUserData(users.at(-1)).prev, "executor");
-    assert.equal(runtime.isRunning, true);
-    assert.equal(runtime.runStarted, true);
-    assert.equal(runtime.chainActive, true);
   } finally {
     harness.dispose();
   }
@@ -656,8 +565,304 @@ test("I-R11 without per-segment agent_end the next segment is still compensated"
     assert.equal(runtime.runStarted, true);
     assert.equal(runtime.isRunning, true);
     assert.equal(runtime.chainActive, true);
-    assert.equal(runtime.ownContinuationPending, false);
     assert.equal(runtime.chainContinues, 1);
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// I-R13 (v4.1): durable main path — hasPendingMessages true and false, one
+// case each; both only assert that the compensation writes zero entries and
+// the role is not mis-flipped by the busy-time input (no own signal: the
+// durable host silently drops busy-time inputs, A-2 measured false)
+// ---------------------------------------------------------------------------
+
+test("I-R13 durable, hasPendingMessages true: settle early-exits and the host continuation keeps the role", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    setDurable(true);
+    await activate(harness, runtime);
+    await harness.dispatchBeforeAgentStart("user", "task one");
+    await harness.dispatchAgentStart();
+    becomeExecutor(harness, runtime);
+
+    await harness.dispatchInput({ text: "switch to the fallback", source: "interactive" });
+    await harness.dispatchAgentEnd();
+    setPendingMessages(harness, true);
+
+    // The settle sees the host's pending messages and must NOT request the
+    // review continuation.
+    const settle = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
+    assert.equal(settle.continue, false, "queued input: the continuation belongs to the host");
+    assert.equal(settle.entries.length, 0);
+    assert.equal(runtime.chainContinues, 0);
+    assert.equal(runtime.getState().role, "executor");
+
+    // The host continues the run on its queue: agent_start only, no
+    // before_agent_start, and the orchestrator writes nothing.
+    await harness.startRunWithoutBeforeAgentStart();
+    assert.equal(roleEntries(harness, "user").length, 1, "no user entry for the queued input");
+    assert.equal(runtime.getState().role, "executor", "the role is kept");
+    assert.equal(runtime.isRunning, true);
+
+    // The input reaches the request context of the continued segment: the
+    // marker clears (C-05c's inputReachedContext; the C-05d aftermath —
+    // notification / budget refund — is out of this package).
+    await harness.emitContextWithSystem(contextWithUserText("switch to the fallback"));
+    assert.equal(runtime.pendingRunInput, null, "the marker clears once the input entered the context");
+    setPendingMessages(harness, false);
+    const review = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
+    assert.equal(review.continue, true, "with the input consumed the settle reviews normally");
+    assert.equal(runtime.chainContinues, 1);
+  } finally {
+    setDurable(false);
+    harness.dispose();
+  }
+});
+
+test("I-R13 durable, hasPendingMessages false: the settle reviews normally and the input flips no role", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    setDurable(true);
+    await activate(harness, runtime);
+    await harness.dispatchBeforeAgentStart("user", "task one");
+    await harness.dispatchAgentStart();
+    becomeExecutor(harness, runtime);
+
+    // A-2 measured false: the host holds (or drops) the input silently, so
+    // `hasPendingMessages()` stays false and the settle must proceed with the
+    // ordinary review continuation — the marker must not interfere.
+    await harness.dispatchInput({ text: "switch to the fallback", source: "interactive" });
+    await harness.dispatchAgentEnd();
+    setPendingMessages(harness, false);
+
+    const settle = await harness.dispatchAgentBeforeSettle({ outcome: "completed" });
+    assert.equal(settle.continue, true, "no host queue: the ordinary review continues");
+    assert.equal(runtime.chainContinues, 1);
+    const usersBefore = roleEntries(harness, "user").length;
+    const branchLength = harness.getBranch().length;
+
+    // The review continuation segment starts WITHOUT before_agent_start: the
+    // compensation writes zero entries and the input flips no role — the
+    // reason is the boundary's review, never a user turn.
+    await harness.startRunWithoutBeforeAgentStart();
+    assert.equal(harness.getBranch().length, branchLength, "the compensation writes no entry");
+    assert.equal(roleEntries(harness, "user").length, usersBefore);
+    assert.equal(runtime.getState().role, "planner", "the boundary's own review handback");
+    assert.equal(
+      runtime.getState().reason,
+      "review",
+      "the input must not turn the transition into a user turn",
+    );
+    assert.equal(runtime.isRunning, true);
+  } finally {
+    setDurable(false);
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// I-R14 (v4): stable busy-time followUp — consumed inside the current run
+// ---------------------------------------------------------------------------
+
+test("I-R14 stable busy-time followUp enters the current run's context: no entry, marker cleared", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness, runtime);
+    await harness.dispatchBeforeAgentStart("user", "build it");
+    await harness.dispatchAgentStart();
+    const usersBefore = roleEntries(harness, "user").length;
+
+    // A follow-up queued while busy is consumed by the CURRENT run's next
+    // request — no before_agent_start ever fires for it (F-8).
+    await harness.dispatchInput({ text: "follow-up detail", source: "interactive" });
+    assert.ok(runtime.pendingRunInput !== null);
+
+    await harness.emitContextWithSystem(contextWithUserText("follow-up detail"));
+
+    assert.equal(
+      roleEntries(harness, "user").length,
+      usersBefore,
+      "no user entry for the busy-time followUp",
+    );
+    assert.equal(runtime.pendingRunInput, null, "the marker clears once the input reached the context");
+
+    // The run settles as usual: the followUp never turned into a user turn.
+    await harness.dispatchAgentSettled(false);
+    assert.equal(runtime.userTurnInRun, false, "agent_settled clears the flag of the initial turn");
+    assert.equal(roleEntries(harness, "user").length, usersBefore);
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// I-R15 (F-1): non-settle continuation with a not-yet-in-context input
+// ---------------------------------------------------------------------------
+
+test("I-R15 non-settle continuation with an unentered input writes no entry; the marker clears later", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness, runtime);
+    await harness.dispatchBeforeAgentStart("user", "task one");
+    await harness.dispatchAgentStart();
+    becomeExecutor(harness, runtime);
+
+    // Busy-time input queues; the segment then ends and the host continues
+    // WITHOUT going through the settle boundary (stable retry/overflow
+    // continuation, `_handlePostAgentRun`).
+    await harness.dispatchInput({ text: "meanwhile also do X", source: "interactive" });
+    await harness.dispatchAgentEnd();
+    const usersBefore = roleEntries(harness, "user").length;
+    const branchLength = harness.getBranch().length;
+
+    await harness.startRunWithoutBeforeAgentStart();
+
+    assert.equal(harness.getBranch().length, branchLength, "a non-settle continuation writes no entry");
+    assert.equal(roleEntries(harness, "user").length, usersBefore);
+    assert.ok(runtime.pendingRunInput !== null, "the marker waits: the input has not entered a context");
+
+    // Later the input reaches the request context: the marker clears.
+    await harness.emitContextWithSystem(contextWithUserText("meanwhile also do X"));
+    assert.equal(runtime.pendingRunInput, null);
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// I-R16 (F-1): request-first × non-settle continuation × unentered input
+// ---------------------------------------------------------------------------
+
+test("I-R16 request-first non-settle continuation with an unentered input writes no entry", async () => {
+  const { harness, runtime } = await setup({ runOrder: "request-first" });
+  try {
+    await activate(harness, runtime);
+    await harness.dispatchBeforeAgentStart("user", "task one");
+    await harness.dispatchAgentStart();
+    becomeExecutor(harness, runtime);
+    await harness.dispatchInput({ text: "and the footer", source: "interactive" });
+    await harness.dispatchAgentEnd();
+    const usersBefore = roleEntries(harness, "user").length;
+
+    // A-1 request-first: the first request arrives before agent_start and
+    // does NOT contain the queued input's text.
+    const messages = await harness.dispatchFirstRunRequest([
+      { role: "system", content: "base", sections: {}, timestamp: 0 },
+      { role: "user", content: [{ type: "text", text: "unrelated retry context" }] },
+    ]);
+
+    assert.equal(roleEntries(harness, "user").length, usersBefore, "no user entry (F-1)");
+    assert.ok(runtime.pendingRunInput !== null, "the text never matched: the marker stays");
+    assert.equal(runtime.getState().role, "executor", "the role is kept across the continuation");
+    assert.ok(Array.isArray(messages));
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// I-R17 (F-3): agent_end without agent_start closes the chain
+// ---------------------------------------------------------------------------
+
+test("I-R17 agent_end without agent_start closes the chain; the next idle input stays idle", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness, runtime);
+    await harness.dispatchBeforeAgentStart("user", "doomed run");
+    await harness.dispatchInput({ text: "queued into the void", source: "interactive" });
+    assert.ok(runtime.pendingRunInput !== null);
+    assert.equal(runtime.queuedInputsInChain, 1);
+
+    // `_prepareRun()` throws: agent_end fires but agent_settled never will,
+    // and this segment never reached agent_start.
+    await harness.dispatchAgentEnd();
+
+    assert.equal(runtime.chainActive, false, "the chain is closed at agent_end (F-3)");
+    assert.equal(runtime.pendingRunInput, null, "the stale marker is dropped");
+    assert.equal(runtime.chainContinues, 0);
+    assert.equal(runtime.queuedInputsInChain, 0, "the budget is not charged for a dead chain");
+    assert.equal(runtime.isRunning, false);
+    assert.equal(runtime.segmentAnnounced, false);
+
+    // The next idle input starts fresh: no marker, no budget charge.
+    await harness.dispatchInput({ text: "fresh start", source: "interactive" });
+    assert.equal(runtime.pendingRunInput, null);
+    assert.equal(runtime.queuedInputsInChain, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// I-R18 (F-7): one compensation per segment, no double reconcile
+// ---------------------------------------------------------------------------
+
+test("I-R18 ten requests in one segment compensate once and never double-reconcile", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness, runtime);
+    becomeExecutor(harness, runtime);
+
+    // A run started without before_agent_start (durable-style): the segment's
+    // first request must compensate, exactly once.
+    runtime.chainActive = true;
+    runtime.runStarted = false;
+    const branchLength = harness.getBranch().length;
+    const reconcileCalls: number[] = [];
+    const originalReconcile = runtime.reconcilePendingBoundary.bind(runtime);
+    runtime.reconcilePendingBoundary = ((entries: readonly unknown[], skip?: (entry: unknown) => boolean) => {
+      reconcileCalls.push(1);
+      return originalReconcile(entries, skip);
+    }) as typeof runtime.reconcilePendingBoundary;
+
+    for (let request = 0; request < 10; request += 1) {
+      await harness.emitContextWithSystem([{ role: "system", content: "base", sections: {}, timestamp: 0 }]);
+    }
+
+    assert.equal(
+      reconcileCalls.length,
+      10,
+      "one fold per request: the compensated first request does not fold twice",
+    );
+    assert.equal(harness.getBranch().length, branchLength, "no entry for the inputless segment");
+    assert.equal(runtime.runStarted, true, "the first request compensated the segment");
+    assert.equal(runtime.isRunning, true);
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// I-R19: idle input clears a stale marker; guarded compensations stay safe
+// ---------------------------------------------------------------------------
+
+test("I-R19 idle input clears a stale marker; compensation under pendingOff or role null never throws", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    // A marker left over from a chain that ended abnormally is dropped by
+    // the next idle input (the user started fresh).
+    runtime.pendingRunInput = { text: "stale", source: "interactive", at: 0 };
+    await harness.dispatchInput({ text: "fresh", source: "interactive" });
+    assert.equal(runtime.pendingRunInput, null);
+
+    // Compensation while an off is pending: no throw, no entry.
+    runtime.chainActive = true;
+    runtime.runStarted = false;
+    runtime.pendingOff = true;
+    const branchLength = harness.getBranch().length;
+    await harness.dispatchAgentStart();
+    assert.equal(harness.getBranch().length, branchLength, "no entry under pendingOff");
+    assert.equal(runtime.isRunning, true);
+
+    // Compensation with no role at all: no throw, no entry.
+    runtime.runStarted = false;
+    runtime.pendingOff = false;
+    await harness.dispatchAgentStart();
+    assert.equal(harness.getBranch().length, branchLength, "no entry without a role");
+    assert.equal(runtime.isRunning, true);
+    assert.equal(runtime.userTurnInRun, false);
   } finally {
     harness.dispose();
   }
