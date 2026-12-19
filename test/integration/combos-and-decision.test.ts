@@ -284,10 +284,11 @@ describe("decision layer on = hint delivery (B8)", () => {
       latePrompt.includes("Decision layer classified this message"),
       "a late classify hint must still be delivered to the planner (A2 fix)",
     );
-    // Consumed exactly once: a further planning request must not repeat it.
+    // Phase-persistent: a further planning request in the same phase (no new
+    // user turn) must still carry it, so the tail stays byte-stable.
     const againPrompt = await rolePromptOf(harness);
-    assert.equal(againPrompt.includes("Decision layer classified this message"), false,
-      "the hint is consumed once and must not repeat");
+    assert.ok(againPrompt.includes("Decision layer classified this message"),
+      "the hint persists across planning requests within the same phase");
 
     // Executor phase must never see the classify hint.
     const tool = harness.getRegisteredTool("orchestrator_handoff");
@@ -312,7 +313,7 @@ describe("decision layer on = hint delivery (B8)", () => {
       "the classify hint must never leak into the executor phase");
   });
 
-  test("a review hint that lands after the review request starts is consumed in review and expires on the next user turn", async () => {
+  test("a review hint that lands after the review request starts persists across review requests and expires on the next user turn", async () => {
     const harness = harnessWithConfig({
       decisionEnabled: true,
       decisionReview: true,
@@ -372,10 +373,11 @@ describe("decision layer on = hint delivery (B8)", () => {
     );
     assert.equal(reviewPrompt.includes("Decision layer classified this message"), false);
 
-    // Consumed once; a third review request must not repeat it.
+    // Phase-persistent: a further review request in the same review phase
+    // must still carry it, so the tail stays byte-stable.
     const repeatPrompt = await rolePromptOf(harness);
-    assert.equal(repeatPrompt.includes("Decision layer reviewed the executor's report"), false,
-      "the review hint must not repeat after consumption");
+    assert.ok(repeatPrompt.includes("Decision layer reviewed the executor's report"),
+      "the review hint persists across review requests within the same phase");
 
     // A NEW user turn expires any unconsumed decision slots.
     await harness.dispatchBeforeAgentStart("user", "next request entirely unrelated");
