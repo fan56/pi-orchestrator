@@ -186,7 +186,7 @@ function contentText(content: unknown): string {
   return "";
 }
 
-/** Bundle `getCurrentTools`: ordered by name, removals before additions. */
+/** Bundle `getCurrentTools`: kept in Map insertion order (first appearance); removals applied before additions within each message. */
 function getCurrentTools(messages: readonly TestMessage[]): unknown[] {
   const tools = new Map<string, unknown>();
   for (const message of messages) {

@@ -17,7 +17,8 @@ Inspired by Google Antigravity's Orchestrator: a Planner/Executor dual-phase wor
 
 ## Requirements
 
-- `@earendil-works/pi-coding-agent` `>= 1.8.0`
+- `@earendil-works/pi-coding-agent` `>= 1.8.0` (CI covers 1.8.0 and 1.10.0, each on Node 22 and 24)
+- `@aiwayds/pi-durable-tui` `0.16.0` (optional second host; needs Node `>= 24`) — see [Using it on pi-durable-tui](#using-it-on-pi-durable-tui)
 - Node.js `>= 22.19`
 - macOS or Linux with `/usr/bin/env` and `git`
 
@@ -80,6 +81,28 @@ All settings live in `~/.pi/agent/pi-orchestrator.json`, or in `<PI_CODING_AGENT
 | `workspaces` | `{}` | Per-directory overrides of the workspace-scoped keys above (routes, caps, `maxReviewRounds`; quota & decision keys are global-only) |
 
 `effort` is `""` (inherit) or one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Changes are picked up at the next lifecycle point; no reload is needed.
+
+## Using it on pi-durable-tui
+
+[pi-durable-tui](https://www.npmjs.com/package/@aiwayds/pi-durable-tui) shares `~/.pi/agent` with regular pi, so a pi-orchestrator that is already installed there is loaded automatically — there is nothing extra to install or configure. To turn it off in that host, use the host's own extension switch, the same way you would disable any other installed extension.
+
+Supported hosts: `@earendil-works/pi-coding-agent` `>= 1.8.0` (CI covers 1.8.0 and 1.10.0, each on Node 22 and 24) and `@aiwayds/pi-durable-tui` `0.16.0` (Node `>= 24`).
+
+On pi-durable-tui, `/orchestrator status` and the Inspector gain up to three extra lines:
+
+- `Host: pi-durable-tui` — shown only on that host.
+- `Tool folding: engaged | not engaged (host renders tool rows)` — reports whether this extension's zero-line tool folding actually took over, as observed, never guessed.
+- `Continuations: <used>/<budget>` — shown when the review budget is finite (pi-durable-tui only).
+
+### Known differences on pi-durable-tui
+
+These are the differences you may actually notice on pi-durable-tui, compared with regular pi. Everything else behaves the same.
+
+1. **Tool rows are not folded to zero lines.** The host renders each tool call in its built-in activity panel, so this extension's zero-line folding never engages there. Phase Cards are unaffected — they still appear and seal as usual. `/orchestrator status` reports this honestly as `Tool folding: not engaged (host renders tool rows)`.
+2. **Runaway protection fires when the Executor's run ends, not mid-step.** The step cap and the consecutive-tool-failure check are evaluated when the Executor's current run finishes, so a stuck Executor is not interrupted at the exact step where the limit is crossed. On regular pi the Planner gets control back within the same step.
+3. **A user task gets at most 5 review rounds, and the 5th is the final one.** The host rejects any further continuation, so on the final review round the Planner's handoff is refused with a notice and it reports the outcome instead. You will never see the host's own continuation-limit error. Regular pi keeps its configured `maxReviewRounds` and is unaffected.
+4. **Messages sent while the agent is running may be dropped by the host.** pi-durable-tui acknowledges them but neither processes nor saves them. The orchestrator cannot recover them; when the run ends it shows one warning listing the original text of every message that was not processed, so you can resend them.
+5. **Smaller differences.** `/fork` keeps the orchestration role entries; `/tree` starts a new session on this host instead of navigating in place; an automatic compact does not re-hydrate the orchestration state (role and plan carry over unaffected; step counters continue from memory).
 
 ## More docs & Development
 
