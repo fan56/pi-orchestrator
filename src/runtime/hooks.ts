@@ -97,7 +97,11 @@ import { decisionStyleText, styleFromAskStyle } from "../core/decision-style.ts"
 // ask-user-question.ts, and handoff.ts does not import hooks.ts, so there is
 // no cycle).
 import { skillRunPlan } from "../tools/handoff.ts";
-import type { commitHandoff as CommitHandoffFn, HandoffResultDetails } from "../tools/handoff.ts";
+import type {
+  CommitHandoffOptions,
+  commitHandoff as CommitHandoffFn,
+  HandoffResultDetails,
+} from "../tools/handoff.ts";
 import type { RunInputRecord, SessionRuntime } from "./session-runtime.ts";
 
 // ---------------------------------------------------------------------------
@@ -160,6 +164,7 @@ export interface OrchestratorHookCallbacks {
   commitHandoff?: (
     ctx: ExtensionContext,
     input: Parameters<typeof CommitHandoffFn>[3],
+    options?: CommitHandoffOptions,
   ) => Promise<AgentToolResult<HandoffResultDetails>>;
 }
 
@@ -1211,26 +1216,57 @@ export function registerOrchestratorHooks(
       // the prompt's `/skill:<name>` gesture into a skill block, the run goes
       // straight to the Executor through the injected `commitHandoff` (never
       // through the handoff tool's execute, so no decision-style first ask
-      // fires here). Gated on the planner's first pass of a plan
-      // (`plan === null`), a user-closed session and the callback itself;
-      // everything else keeps the normal planner flow. The skill body stays
-      // in the user message — the committed plan only names the skill.
-      const commit = callbacks.commitHandoff;
-      const skillBlock =
-        commit !== undefined &&
-        state.role === "planner" &&
-        state.plan === null &&
-        !runtime.userClosed()
-          ? parseSkillBlock(event.prompt)
-          : null;
+      // fires here). Gated on the planner's first pass of a plan, a
+      // user-closed session and the callback itself; everything else keeps
+      // the normal planner flow. The skill body stays in the user message —
+      // the committed plan only names the skill.
+      //
+      // C-2: the conditions are judged on the POST-transition state — after
+      // `applyUserTurnTransition` every fresh user turn is a planner first
+      // pass (plan null), so a slash gesture following a Stop-interrupted
+      // executor or review run still goes direct instead of degrading to the
+      // normal planner flow.
+      //
+      // R3 relevance guard: the prompt's skill block only triggers the direct
+      // path when this submission's pre-expansion text was the matching
+      // `/skill:<name>` gesture (recorded one-shot by the `input` listener);
+      // a hand-pasted block has no matching gesture and keeps the planner
+      // flow. The gesture marker is consumed here either way.
+      const gestureSkill = runtime.pendingSlashSkillName;
+      runtime.pendingSlashSkillName = null;
       // Entry order is load-bearing: the user-turn transition lands the
       // `user` entry first, then the handoff commit writes the executor
       // entry.
       applyUserTurnTransition(ctx, event.prompt);
-      if (commit !== undefined && skillBlock !== null) {
-        await commit(ctx, {
-          plan: skillRunPlan(skillBlock.name, skillBlock.userMessage ?? ""),
-        });
+      const postTransition = runtime.getState();
+      const commit = callbacks.commitHandoff;
+      const skillBlock =
+        commit !== undefined &&
+        postTransition.role === "planner" &&
+        postTransition.plan === null &&
+        !runtime.userClosed()
+          ? parseSkillBlock(event.prompt)
+          : null;
+      if (commit !== undefined && skillBlock !== null && skillBlock.name === gestureSkill) {
+        const committed = await commit(
+          ctx,
+          { plan: skillRunPlan(skillBlock.name, skillBlock.userMessage ?? "") },
+          // B-1: no hidden steer notice on this path — the run's first request
+          // has no assistant/toolResult pair between the user prompt and the
+          // notice, so the notice would land as a second adjacent user
+          // message. The same request's `context_with_system` tail already
+          // carries the executor view.
+          { notify: false },
+        );
+        if (committed.isError) {
+          // C-2: a refused commit (bad config, missing credentials) must not
+          // be silent — warn once, then fall through to the normal planner
+          // flow.
+          ctx.ui.notify(
+            `Slash-skill direct run refused: ${committed.details?.error ?? "unknown reason"} — continuing with the normal planner flow.`,
+            "warning",
+          );
+        }
       }
     }
 
@@ -1289,6 +1325,18 @@ export function registerOrchestratorHooks(
     }
     if (!runtime.chainActive) {
       runtime.undeliveredRunInputs = [];
+      // WP-14c / R3 relevance guard (one-shot, see
+      // `SessionRuntime.pendingSlashSkillName`): the host expands a
+      // `/skill:<name>` gesture only AFTER this event, so the pre-expansion
+      // text is the only proof that the prompt's skill block came from a real
+      // gesture. Extension sources never reach this branch (early return
+      // above). Still pure observation: no transform, no `handled`, the
+      // listener keeps returning `undefined` (contract (e)).
+      const raw = event.text.trimStart();
+      const gestureName = raw.startsWith("/skill:")
+        ? raw.slice("/skill:".length).trim().split(/\s+/)[0] ?? ""
+        : "";
+      runtime.pendingSlashSkillName = gestureName === "" ? null : gestureName;
       return undefined;
     }
     if (runtime.pendingOff) {

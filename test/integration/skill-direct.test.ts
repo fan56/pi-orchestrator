@@ -34,7 +34,7 @@ import {
   createSessionRuntime,
   type SessionRuntime,
 } from "../../src/runtime/session-runtime.ts";
-import { ENTRY_ROLE } from "../../src/core/types.ts";
+import { ENTRY_ROLE, MSG_NOTICE } from "../../src/core/types.ts";
 import { ConfigStore } from "../../src/infra/config-store.ts";
 import { commitHandoff, createHandoffTool, skillRunPlan } from "../../src/tools/handoff.ts";
 import { registerLoadTimeTools } from "../../src/tools/registry.ts";
@@ -72,7 +72,12 @@ async function setup(withCommitCallback = true): Promise<Setup> {
     switchToVirtualModel: async () => true,
     isVirtualModel,
     ...(withCommitCallback
-      ? { commitHandoff: (ctx, input) => commitHandoff(harness.pi, runtime, ctx, input) }
+      ? {
+          // Mirrors the index.ts injection, including the options passthrough
+          // (B-1: the direct path commits with `{ notify: false }`).
+          commitHandoff: (ctx, input, options) =>
+            commitHandoff(harness.pi, runtime, ctx, input, options),
+        }
       : {}),
   });
   await harness.dispatchSessionStart();
@@ -128,6 +133,14 @@ test("an expanded skill prompt commits the executor handoff after the user entry
     // The just-activated turn keeps the normal flow (see the last test);
     // the skill prompt arrives on the NEXT user turn.
     await harness.dispatchBeforeAgentStart("user", "hello");
+    // R3 guard driver: a real gesture is observed by the idle `input` event
+    // (pre-expansion text) before the host expands it into the prompt. The
+    // chain must have settled first, so the input lands as idle input.
+    await harness.dispatchAgentSettled();
+    await harness.dispatchInput({
+      text: "/skill:repo-audit also check the docs folder",
+      source: "interactive",
+    });
     await harness.dispatchBeforeAgentStart("user", SKILL_TEXT_WITH_MESSAGE);
 
     const entries = roleEntries(harness);
@@ -157,6 +170,9 @@ test("an expanded skill prompt without a trailing user message commits the skill
   try {
     await activate(harness);
     await harness.dispatchBeforeAgentStart("user", "hello");
+    // R3 guard driver (see the first test): idle gesture, then the expansion.
+    await harness.dispatchAgentSettled();
+    await harness.dispatchInput({ text: "/skill:repo-audit", source: "interactive" });
     await harness.dispatchBeforeAgentStart("user", SKILL_TEXT);
 
     const handoff = entryData(roleEntries(harness).at(-1));
@@ -277,6 +293,136 @@ test("a skill text consumed through the compensation path (no before_agent_start
     );
     assert.equal(roleEntries(harness, "user").length, 1);
     assert.equal(entryData(roleEntries(harness).at(-1)).reason, "user");
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// B-1 regression: the direct commit must not steer a hidden notice
+// ---------------------------------------------------------------------------
+
+test("the slash-direct commit sends no hidden notice (B-1): the steered queue stays empty", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness);
+    await harness.dispatchBeforeAgentStart("user", "hello");
+    await harness.dispatchAgentSettled();
+    await harness.dispatchInput({ text: "/skill:repo-audit", source: "interactive" });
+    await harness.dispatchBeforeAgentStart("user", SKILL_TEXT);
+
+    assert.equal(runtime.getState().role, "executor", "the direct commit landed");
+    const steered = harness.sentMessages.filter(
+      (sent) => sent.message.customType === MSG_NOTICE,
+    );
+    assert.equal(
+      steered.length,
+      0,
+      "B-1: the run's first request has no assistant/toolResult pair between the prompt and a notice, so the notice would become a second adjacent user message — none may be steered",
+    );
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R3 relevance guard: only a real /skill: gesture triggers the direct path
+// ---------------------------------------------------------------------------
+
+test("a matching /skill: gesture observed by the input event drives the direct path", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness);
+    await harness.dispatchBeforeAgentStart("user", "hello");
+    await harness.dispatchAgentSettled();
+    await harness.dispatchInput({
+      text: "/skill:repo-audit also check the docs folder",
+      source: "interactive",
+    });
+    await harness.dispatchBeforeAgentStart("user", SKILL_TEXT_WITH_MESSAGE);
+
+    const entries = roleEntries(harness);
+    assert.equal(entryData(entries.at(-2)).reason, "user", "the user entry lands first");
+    assert.equal(entryData(entries.at(-1)).reason, "handoff", "the direct handoff lands second");
+    assert.equal(runtime.getState().role, "executor");
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("an expanded skill block without a matching /skill: gesture keeps the normal planner flow", async () => {
+  const { harness } = await setup();
+  try {
+    await activate(harness);
+    await harness.dispatchBeforeAgentStart("user", "hello");
+    await harness.dispatchAgentSettled();
+    // No `input` event: the harness feeds the expanded text directly, so the
+    // block cannot have come from a host expansion of a `/skill:` gesture —
+    // this is the hand-pasted-text misfire surface (R3).
+    await harness.dispatchBeforeAgentStart("user", SKILL_TEXT);
+
+    assert.equal(
+      roleEntries(harness, "handoff").length,
+      0,
+      "no direct handoff without the gesture",
+    );
+    assert.equal(roleEntries(harness, "user").length, 2, "both turns keep the user transition");
+    assert.equal(entryData(roleEntries(harness).at(-1)).reason, "user");
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("a gesture naming a different skill keeps the normal planner flow", async () => {
+  const { harness } = await setup();
+  try {
+    await activate(harness);
+    await harness.dispatchBeforeAgentStart("user", "hello");
+    await harness.dispatchAgentSettled();
+    await harness.dispatchInput({ text: "/skill:some-other-skill", source: "interactive" });
+    await harness.dispatchBeforeAgentStart("user", SKILL_TEXT);
+
+    assert.equal(
+      roleEntries(harness, "handoff").length,
+      0,
+      "the skill name must match the gesture",
+    );
+    assert.equal(entryData(roleEntries(harness).at(-1)).reason, "user");
+  } finally {
+    harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// C-2: a slash gesture after an interrupted (Stop) run still goes direct
+// ---------------------------------------------------------------------------
+
+test("a /skill: gesture after a Stop-interrupted executor run goes direct (C-2)", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await activate(harness);
+    await harness.dispatchBeforeAgentStart("user", "long task");
+    const result = await executeHandoff(harness);
+    assert.notEqual(result.isError, true);
+    await harness.dispatchTurnStart();
+    await harness.dispatchMessageEnd({
+      role: "assistant",
+      content: [{ type: "text", text: "Working on it." }],
+      stopReason: "stop",
+      timestamp: 20,
+    });
+    // The Executor is interrupted by a Stop:
+    await harness.dispatchAgentSettled(true);
+
+    await harness.dispatchInput({ text: "/skill:repo-audit", source: "interactive" });
+    await harness.dispatchBeforeAgentStart("user", SKILL_TEXT);
+
+    assert.equal(
+      entryData(roleEntries(harness).at(-1)).reason,
+      "handoff",
+      "the post-transition planner first pass goes direct instead of degrading to planning",
+    );
+    assert.equal(runtime.getState().role, "executor");
   } finally {
     harness.dispose();
   }

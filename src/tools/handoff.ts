@@ -118,6 +118,32 @@ export interface HandoffHook {
 }
 
 /**
+ * Optional behaviour switches for `commitHandoff` (sync-v2 §4.7/§4.11).
+ * Defaults keep the handoff-tool call shape byte-identical (compatibility
+ * line).
+ */
+export interface CommitHandoffOptions {
+  /**
+   * B-1: `false` skips the hidden executor anchor notice. The slash-direct
+   * path passes `false` — the run's first request has no assistant/toolResult
+   * pair between the user prompt and the notice, so the steered notice would
+   * land as a second adjacent user message (rejected by Bedrock-class
+   * providers). The same request's tail already carries the executor view.
+   * Default (omitted / `true`) sends the notice.
+   */
+  readonly notify?: boolean;
+  /**
+   * R-3: the first-handoff hook, run by `commitHandoff` AFTER every invariant
+   * check passed and BEFORE the entry is written. Returning `true` aborts:
+   * `isError`, no entry, no ledger. The tool forwards its hook here so a
+   * refused handoff never asks and an aborted ask never commits.
+   */
+  readonly beforeFirstHandoff?: HandoffHook["beforeFirstHandoff"];
+  /** Abort signal forwarded to `beforeFirstHandoff`. */
+  readonly signal?: AbortSignal;
+}
+
+/**
  * Extension callbacks consumed by hooks.ts via `import type` only (sync-v2
  * §4.11). All members optional; a missing `commitHandoff` makes the
  * slash-direct path skip silently.
@@ -126,6 +152,7 @@ export interface OrchestratorHookCallbacks {
   readonly commitHandoff?: (
     ctx: ExtensionContext,
     input: Parameters<typeof commitHandoff>[3],
+    options?: CommitHandoffOptions,
   ) => Promise<AgentToolResult<HandoffResultDetails>>;
 }
 
@@ -150,6 +177,23 @@ function nextReviewRound(reviewRound: number, plan: string | null): number {
 }
 
 /**
+ * Defensive session-id read (R-4/C-4): mirrors the hooks-side `sessionIdOf` —
+ * a session manager without `getSessionId` (or a context that throws on the
+ * call) degrades to the empty id, which plan-artifacts map to the shared
+ * `session/` subdirectory. Kept local to handoff.ts on purpose: the hooks
+ * copy lives in a region this batch must not touch.
+ */
+function sessionIdOf(sessionManager: unknown): string {
+  try {
+    const id = (sessionManager as { getSessionId?: () => unknown } | null | undefined)
+      ?.getSessionId?.();
+    return typeof id === "string" ? id : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
  * Programmatic handoff commit shared by the tool and the slash-skill direct
  * path (sync-v2 §4.7). Performs every invariant check, then appends the role
  * entry, folds it into the runtime, opens the task run for a validated task
@@ -166,6 +210,7 @@ export async function commitHandoff(
     readonly tasks?: readonly PlanTaskSpec[];
     readonly dependencyAnalysis?: string;
   },
+  options?: CommitHandoffOptions,
 ): Promise<AgentToolResult<HandoffResultDetails>> {
   const state = runtime.getState();
   const deny = (reason: string): AgentToolResult<HandoffResultDetails> =>
@@ -242,6 +287,30 @@ export async function commitHandoff(
   }
   const hasTasks = tasks !== undefined && tasks.length >= 2;
 
+  // R-3: the first-handoff hook fires only after EVERY invariant check has
+  // passed (config, plan format, task graph) and before anything is written —
+  // a handoff refused for a bad parameter must never have asked, and an
+  // aborted ask must not write an entry or open a ledger. Review send-backs
+  // (`state.plan !== null`) never re-trigger it.
+  const beforeFirstHandoff = options?.beforeFirstHandoff;
+  if (beforeFirstHandoff !== undefined && state.plan === null) {
+    // Only the handoff tool injects this hook, and only its `execute` has an
+    // `ExtensionToolContext`; the slash-direct path passes no hook at all,
+    // so the narrowing below is exact at every reachable call site.
+    const aborted = await beforeFirstHandoff(ctx as ExtensionToolContext, options?.signal);
+    if (aborted) {
+      return result(
+        "orchestrator_handoff: aborted before the first handoff by an extension hook.",
+        {
+          reviewRound: state.reviewRound,
+          truncated: false,
+          error: "aborted by beforeFirstHandoff",
+        },
+        true,
+      );
+    }
+  }
+
   const truncated = plan.length > PLAN_MAX_CHARS;
   const storedPlan = truncated ? plan.slice(0, PLAN_MAX_CHARS) : plan;
   const notes =
@@ -287,15 +356,25 @@ export async function commitHandoff(
     ...(closedCard !== undefined ? { closedCard } : {}),
   };
 
-  if (hasTasks && tasks !== undefined) {
-    // Open the serial task run for this round and persist the DAG artifact
-    // (best-effort: a failed write returns null and the handoff proceeds).
-    runtime.taskRun = startTaskRun(tasks, taskOrder, reviewRound);
-    writePlanTasks(ctx.sessionManager.getSessionId(), reviewRound, tasks);
-  }
-
   pi.appendEntry(ENTRY_ROLE, entry);
   runtime.applyCommittedEntry(ctx.sessionManager.getBranch().at(-1));
+
+  if (hasTasks && tasks !== undefined) {
+    // R-4: the ledger opens only AFTER the role entry is committed — a
+    // failure above can no longer leave a ledger without its matching entry
+    // (which would render into the next review's `<task_results>`). The
+    // session id is read defensively: a context without `getSessionId` (or
+    // one that throws) degrades to the shared artifacts subdirectory.
+    // (Best-effort: a failed artifact write returns null and the handoff
+    // proceeds.)
+    runtime.taskRun = startTaskRun(tasks, taskOrder, reviewRound);
+    writePlanTasks(sessionIdOf(ctx.sessionManager), reviewRound, tasks);
+  } else {
+    // S-1: a handoff without a task graph replaces any stale ledger — the
+    // previous run's abandoned tasks must not surface in the next review's
+    // `<task_results>`. With a task graph the assignment above replaces it.
+    runtime.taskRun = null;
+  }
 
   const notice =
     hasTasks && tasks !== undefined
@@ -311,16 +390,22 @@ export async function commitHandoff(
         })
       : NOTICES.handoff;
 
-  pi.sendMessage(
-    {
-      customType: MSG_NOTICE,
-      content: notice,
-      display: false,
-      details: { v: 1, kind: "handoff", reviewRound, reason: "handoff" },
-    },
-    // Call shape locked by the compatibility line (I-H1): steer, no triggerTurn.
-    { deliverAs: "steer" },
-  );
+  // B-1: the slash-direct path passes `notify: false` — its first request has
+  // no assistant/toolResult pair between the user prompt and this notice, so
+  // the steered notice would become a second adjacent user message. The
+  // handoff-tool path keeps the notice (call shape locked by the
+  // compatibility line, I-H1: steer, no triggerTurn).
+  if (options?.notify !== false) {
+    pi.sendMessage(
+      {
+        customType: MSG_NOTICE,
+        content: notice,
+        display: false,
+        details: { v: 1, kind: "handoff", reviewRound, reason: "handoff" },
+      },
+      { deliverAs: "steer" },
+    );
+  }
 
   // P0-3: do not assign runtime.stepRole — the current step remains Planner.
   const prefix =
@@ -359,24 +444,14 @@ export function createHandoffTool(
       _onUpdate: unknown,
       ctx: ExtensionToolContext,
     ): Promise<AgentToolResult<HandoffResultDetails>> => {
-      // beforeFirstHandoff fires only on the first handoff of a plan
-      // (`state.plan === null`); review send-backs never re-trigger it.
-      if (hooks.beforeFirstHandoff !== undefined && runtime.getState().plan === null) {
-        const aborted = await hooks.beforeFirstHandoff(ctx, signal);
-        if (aborted) {
-          const state = runtime.getState();
-          return result(
-            "orchestrator_handoff: aborted before the first handoff by an extension hook.",
-            {
-              reviewRound: state.reviewRound,
-              truncated: false,
-              error: "aborted by beforeFirstHandoff",
-            },
-            true,
-          );
-        }
-      }
-      return commitHandoff(pi, runtime, ctx, params);
+      // R-3: the `beforeFirstHandoff` hook is no longer invoked here — it is
+      // forwarded through `options` and runs inside `commitHandoff` after
+      // every validation passed (a refused handoff never asks; an aborted ask
+      // writes no entry and opens no ledger).
+      return commitHandoff(pi, runtime, ctx, params, {
+        beforeFirstHandoff: hooks.beforeFirstHandoff,
+        signal,
+      });
     },
   };
 }
@@ -384,18 +459,23 @@ export function createHandoffTool(
 /**
  * Short English plan for the slash-skill direct-to-executor path (sync-v2
  * §4.7): names the skill and its arguments only — never embeds the skill body,
- * which the Executor loads itself by invoking the skill.
+ * which is already present as the skill block in the user message (C-3: the
+ * Executor has no slash-invocation tool, so the plan points at that block
+ * instead of a `/skill:` gesture). S-10: the user-supplied arguments are
+ * flattened to a single line (whitespace runs folded to spaces, trimmed) so
+ * newlines or tag-like fragments cannot break the plan/tail tag structure.
  */
 export function skillRunPlan(name: string, args: string): string {
   const skill = name.trim();
-  const argv = args.trim();
-  const invocation = `/skill:${skill}${argv === "" ? "" : ` ${argv}`}`;
+  const argv = args.replace(/\s+/g, " ").trim();
+  const argumentsClause =
+    argv === "" ? " No arguments were supplied." : ` Its arguments are: ${argv}`;
   return [
     "# Plan",
     "## Goal",
     `Run the skill "${skill}" with the arguments supplied by the user.`,
     "## Steps",
-    `1. Invoke ${invocation} and follow its instructions exactly — verify: the skill's steps complete without errors.`,
+    `1. Follow the skill block named "${skill}" in the user message exactly, step by step.${argumentsClause} Verify: the skill's steps complete without errors.`,
     "## Verification",
     "- The skill finished and its outcome is reported with explicit evidence.",
   ].join("\n");

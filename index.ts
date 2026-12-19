@@ -237,7 +237,7 @@ export function createOrchestratorExtension(
       decisionLog: () => decisionLog,
       // WP-14c (hooks D, sync-v2 §4.11): the slash-skill direct path commits
       // through the same programmatic entry the handoff tool uses.
-      commitHandoff: (ctx, input) => commitHandoff(pi, runtime, ctx, input),
+      commitHandoff: (ctx, input, options) => commitHandoff(pi, runtime, ctx, input, options),
     });
 
     // 8. Spinner coupling. Start on `agent_start` (P1-10): a `_prepareRun()`

@@ -493,3 +493,40 @@ test("switching to a physical model during the review clears the settled task ru
     harness.dispose();
   }
 });
+
+// ---------------------------------------------------------------------------
+// S-1: an abandoned ledger must not survive into the next review
+// ---------------------------------------------------------------------------
+
+test("executor Stop, a new user turn and a no-tasks handoff leave no stale <task_results> in the review tail (S-1)", async () => {
+  const { harness, runtime } = await setup();
+  try {
+    await handOffTasks(harness, [task("task-a", [], ["src/**"]), task("task-b", ["task-a"], ["src/b/**"])]);
+    await executeTaskUpdate(harness, { id: "task-a", status: "running" });
+
+    // Stop while the Executor is mid-run:
+    await harness.dispatchAgentSettled(true);
+    assert.ok(runtime.taskRun !== null, "the abandoned run is still staged before the new turn");
+
+    // The next user turn opens a fresh plan; the new handoff carries NO tasks.
+    await harness.dispatchBeforeAgentStart("user", "take a new direction");
+    const result = await executeHandoff(harness, { plan: PLAN });
+    assert.notEqual(result.isError, true, `handoff failed: ${JSON.stringify(result.content)}`);
+    assert.equal(
+      runtime.taskRun,
+      null,
+      "S-1: a handoff without a task graph clears the stale ledger",
+    );
+
+    await settleIntoReview(harness);
+    const tail = await tailStateOf(harness);
+    assert.match(tail, /<orchestrator-state role="planner" mode="review">/);
+    assert.ok(
+      !tail.includes("<task_results>"),
+      "the abandoned task graph must not render into the new review",
+    );
+  } finally {
+    harness.dispose();
+  }
+});
+

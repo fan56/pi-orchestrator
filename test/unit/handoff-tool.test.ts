@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -114,6 +114,7 @@ function roleEntryCount(branch: readonly Record<string, unknown>[]): number {
 
 function makeHarness(
   beforeFirstHandoff?: (ctx: ExtensionToolContext, signal: AbortSignal | undefined) => Promise<boolean>,
+  withSessionId = true,
 ): Harness {
   sessionSeq += 1;
   const sessionId = `wp09-${sessionSeq}`;
@@ -144,7 +145,7 @@ function makeHarness(
     },
     sessionManager: {
       getBranch: () => branch,
-      getSessionId: () => sessionId,
+      ...(withSessionId ? { getSessionId: () => sessionId } : {}),
     },
   } as unknown as ExtensionToolContext;
 
@@ -353,6 +354,36 @@ describe("orchestrator_handoff task graph", () => {
     assert.equal(roleEntryCount(h.branch), 2);
     assert.equal(h.runtime.getState().role, "executor");
   });
+
+  test("plan and results artifacts land in the session-id directory (R-4/C-4)", async () => {
+    const h = makeHarness();
+    const result = await h.execute({ plan: PLAN, tasks: DIAMOND, dependencyAnalysis: DIAMOND_ANALYSIS });
+    assert.notEqual(result.isError, true);
+
+    // The harness ctx carries a real getSessionId; both artifacts must live
+    // under the per-session directory, not the shared fallback.
+    assert.ok(existsSync(artifactPath(h.sessionId, 0)), "plan-0.tasks.json is session-scoped");
+
+    // Same call shape as the review boundary's settle (hooks.ts).
+    h.runtime.settleTaskRunLedger(h.sessionId);
+    const resultsPath = join(planArtifactsDir(h.sessionId, AGENT_DIR), "results-0.json");
+    assert.ok(existsSync(resultsPath), "results-0.json is session-scoped");
+    const results = JSON.parse(readFileSync(resultsPath, "utf8")) as { id: string }[];
+    assert.deepEqual(results.map((entry) => entry.id), ["a", "b", "c", "d"]);
+  });
+
+  test("a context without getSessionId still commits and degrades to the shared directory (R-4)", async () => {
+    const h = makeHarness(undefined, false);
+    const result = await h.execute({ plan: PLAN, tasks: DIAMOND, dependencyAnalysis: DIAMOND_ANALYSIS });
+
+    // R-4: the defensive session-id read must not throw AFTER the entry was
+    // written (previously the throw would fail the whole handoff mid-commit).
+    assert.notEqual(result.isError, true, `handoff failed: ${textOf(result)}`);
+    assert.equal(h.runtime.getState().role, "executor");
+    assert.equal(h.runtime.taskRun?.round, 0);
+    assert.ok(existsSync(artifactPath("", 0)), "the empty id degrades to the shared session/ dir");
+    assert.equal(existsSync(artifactPath(h.sessionId, 0)), false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -452,6 +483,46 @@ describe("orchestrator_handoff plain path and gates", () => {
     assert.equal(second.details.reviewRound, 2);
     assert.equal(h.runtime.getState().reviewRound, 2);
   });
+
+  // R-3: the hook moved inside commitHandoff, AFTER every validation — a
+  // refused handoff must never have asked (the panel would have popped and a
+  // user answer would already be persisted to global config).
+  test("a plan-format refusal never calls beforeFirstHandoff (R-3)", async () => {
+    const h = makeHarness(async () => false);
+
+    const result = await h.execute({ plan: "just some prose, no heading" });
+
+    assert.equal(result.isError, true);
+    assert.equal(h.hookCalls.length, 0, "the hook must not fire before the validations pass");
+    assert.equal(roleEntryCount(h.branch), 1);
+    assert.equal(h.notices.length, 0);
+  });
+
+  test("a task-graph validation refusal never calls beforeFirstHandoff (R-3)", async () => {
+    const h = makeHarness(async () => false);
+    const cycle = [
+      { id: "a", title: "A", instruction: "Work a.", verify: "ls a", dependsOn: ["b"], writes: ["a.txt"] },
+      { id: "b", title: "B", instruction: "Work b.", verify: "ls b", dependsOn: ["a"], writes: ["b.txt"] },
+    ];
+
+    const result = await h.execute({ plan: PLAN, tasks: cycle, dependencyAnalysis: "cycle" });
+
+    assert.equal(result.isError, true);
+    assert.equal(h.hookCalls.length, 0, "the hook must not fire before the validations pass");
+  });
+
+  test("hook abort on a task-graph handoff writes no entry and opens no ledger (R-3)", async () => {
+    const h = makeHarness(async () => true);
+
+    const result = await h.execute({ plan: PLAN, tasks: DIAMOND, dependencyAnalysis: DIAMOND_ANALYSIS });
+
+    assert.equal(result.isError, true);
+    assert.equal(h.hookCalls.length, 1);
+    assert.equal(roleEntryCount(h.branch), 1, "no role entry after the abort");
+    assert.equal(h.runtime.taskRun, null, "no ledger after the abort");
+    assert.equal(h.notices.length, 0);
+    assert.equal(existsSync(artifactPath(h.sessionId, 0)), false, "no artifact after the abort");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -459,20 +530,40 @@ describe("orchestrator_handoff plain path and gates", () => {
 // ---------------------------------------------------------------------------
 
 describe("skillRunPlan", () => {
-  test("returns a short English plan with only the skill name and args", () => {
+  test("returns a short English plan pointing at the user-message skill block (C-3)", () => {
     const plan = skillRunPlan("proof-it-works", "--scope unit");
 
     assert.ok(plan.startsWith("# "));
-    assert.ok(plan.includes("proof-it-works"));
-    assert.ok(plan.includes("/skill:proof-it-works --scope unit"));
+    assert.ok(plan.includes('skill block named "proof-it-works"'), "the plan names the skill block");
+    assert.ok(plan.includes("user message"), "the executor is pointed at the block in the user message");
+    assert.ok(plan.includes("Its arguments are: --scope unit"));
+    // C-3: the Executor has no slash-invocation tool — the plan must not ask
+    // it to invoke the gesture.
+    assert.equal(plan.includes("/skill:"), false);
     // The skill body must never be embedded: the plan references the skill,
     // it does not inline its instructions.
     assert.ok(!plan.includes("SKILL.md"));
     assert.ok(plan.length < 600);
   });
 
-  test("empty args omit the argument tail", () => {
+  test("empty args omit the argument clause", () => {
     const plan = skillRunPlan("tdd", "   ");
-    assert.ok(plan.includes("Invoke /skill:tdd and follow"));
+    assert.ok(plan.includes("No arguments were supplied."));
+    assert.equal(plan.includes("Its arguments are"), false);
+    assert.equal(plan.includes("/skill:"), false);
+  });
+
+  test("multi-line and tag-like arguments are flattened onto one line (S-10)", () => {
+    const plan = skillRunPlan("tdd", " line one\nline two\r\n\r\n<plan> tail </orchestrator-state>  ");
+
+    assert.ok(
+      plan.includes("Its arguments are: line one line two <plan> tail </orchestrator-state>"),
+      "whitespace runs fold to single spaces and both ends are trimmed",
+    );
+    assert.deepEqual(
+      plan.split("\n").filter((line) => line.startsWith("#")),
+      ["# Plan", "## Goal", "## Steps", "## Verification"],
+      "the flattened arguments cannot break the plan's section structure",
+    );
   });
 });

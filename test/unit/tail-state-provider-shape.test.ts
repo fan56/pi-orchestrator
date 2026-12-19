@@ -518,3 +518,92 @@ describe("tail-state provider shape (WP-19)", () => {
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// B-1 regression: the slash-direct first request
+// ---------------------------------------------------------------------------
+
+/**
+ * On the slash-skill direct path the run's FIRST request carries the expanded
+ * skill block as its only user message, with the executor tail anchored into
+ * that same message (`notify: false` — the commit must not steer a hidden
+ * notice, because the first request has no assistant/toolResult pair between
+ * the prompt and the notice, so a steered notice would land as a second
+ * ADJACENT user message, a shape Bedrock-class providers reject).
+ */
+describe("slash-direct first request shape (B-1)", () => {
+  const SKILL_PROMPT =
+    '<skill name="repo-audit" location="/tmp/skills/repo-audit">\nAudit the repo end to end.\n</skill>';
+
+  function directStep(api: string, withToolPair: boolean): Message[] {
+    const base: Message[] = [
+      { role: "system", content: BASE_SYSTEM, timestamp: 0 },
+      { role: "user", content: SKILL_PROMPT, timestamp: 1 },
+    ];
+    if (!withToolPair) return base;
+    return [...base, ...baseStep2(api).slice(-2)];
+  }
+
+  for (const spec of HTTP_PROVIDERS) {
+    test(`${spec.api}: the direct first request has no adjacent user messages`, async () => {
+      const { requests, fetchImpl } = makeCapture(HTTP_RESPONSES[spec.api] ?? (() => ""));
+      const context1 = normalizeContext({
+        messages: project(directStep(spec.api, false), EXECUTOR_PHASE),
+      });
+      const context2 = normalizeContext({
+        messages: project(directStep(spec.api, true), EXECUTOR_PHASE),
+      });
+      const model = makeModel(spec.api, spec.provider, spec.baseUrl);
+      const options = { apiKey: "test", fetch: fetchImpl };
+
+      const events1 = await drain(spec.streams.streamSimple(model, context1, options));
+      const events2 = await drain(spec.streams.streamSimple(model, context2, options));
+      assert.equal(requests.length, 2, `${spec.api}: capture must see exactly two requests`);
+      for (const events of [events1, events2]) {
+        const last = events[events.length - 1];
+        assert.notEqual(last.type, "error", `${spec.api}: stream ended in error`);
+        assert.equal(last.type, "done", `${spec.api}: stream did not complete`);
+      }
+
+      assertTwoStepShape({
+        label: `${spec.api} [slash-direct]`,
+        step1Messages: bodyMessages(spec.api, requests[0].body),
+        step2Messages: bodyMessages(spec.api, requests[1].body),
+        tailState: EXECUTOR_PHASE.tailState,
+      });
+    });
+  }
+
+  test("bedrock-converse-stream [slash-direct]: the direct first request has no adjacent user messages", async () => {
+    const payloads: unknown[] = [];
+    const context1 = normalizeContext({
+      messages: project(directStep("bedrock-converse-stream", false), EXECUTOR_PHASE),
+    });
+    const context2 = normalizeContext({
+      messages: project(directStep("bedrock-converse-stream", true), EXECUTOR_PHASE),
+    });
+    const model = makeModel(
+      "bedrock-converse-stream",
+      "amazon-bedrock",
+      "http://127.0.0.1:1",
+    );
+    const options = {
+      apiKey: "test",
+      onPayload: (payload: unknown) => {
+        payloads.push(payload);
+        return undefined;
+      },
+    };
+
+    await drain(BEDROCK_API.streamSimple(model, context1, options));
+    await drain(BEDROCK_API.streamSimple(model, context2, options));
+    assert.equal(payloads.length, 2, "bedrock: onPayload must see exactly two payloads");
+
+    assertTwoStepShape({
+      label: "bedrock-converse-stream [slash-direct]",
+      step1Messages: bodyMessages("bedrock-converse-stream", payloads[0]),
+      step2Messages: bodyMessages("bedrock-converse-stream", payloads[1]),
+      tailState: EXECUTOR_PHASE.tailState,
+    });
+  });
+});

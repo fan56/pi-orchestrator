@@ -193,6 +193,15 @@ export class SessionRuntime {
   decisionClassifyNotice: string | null = null;
   /** Decision-layer goal hint for the current user turn; same lifecycle. */
   decisionGoalHint: string | null = null;
+  /**
+   * WP-14c / R3 relevance guard: the skill name of the `/skill:<name>` gesture
+   * seen in the LAST idle `input` event. The host expands the gesture only
+   * AFTER that event, so the pre-expansion text is the only proof that a
+   * prompt's skill block came from a real gesture rather than hand-pasted
+   * text. One-shot: consumed by the slash-direct branch, overwritten by the
+   * next idle input, cleared by `resetSessionScopedState()`.
+   */
+  pendingSlashSkillName: string | null = null;
   /** Message ids already classified, so the host re-presenting a prompt never re-bills. */
   classifiedMessageIds: Map<string, DecisionSite> = new Map<string, DecisionSite>();
   /** Message ids already goal-checked (same dedup, goal site). */
@@ -337,6 +346,14 @@ export class SessionRuntime {
     this.pendingAbortResume = null;
     this.resumePending = false;
     this.scopeViolations = [];
+    // WP-14a (B-2 follow-up): the decision hint slots must not survive an
+    // off — the other work package makes them phase-persistent while a phase
+    // is live, so a stale hint leaking past the off landing point would
+    // surface in a later phase's tail. Same for the slash-gesture marker.
+    this.decisionReviewHint = null;
+    this.decisionClassifyNotice = null;
+    this.decisionGoalHint = null;
+    this.pendingSlashSkillName = null;
   }
 
   /**
