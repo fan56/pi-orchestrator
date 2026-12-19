@@ -252,6 +252,25 @@ export class SessionRuntime {
    * `resetFeatureFields()`.
    */
   decisionStyle: DecisionStyle | null = null;
+  /**
+   * Staged abort-resume handoff (sync-v2 §4.9): the role the loop should
+   * resume into after an aborted run. The required state is read from the
+   * fold, never copied. Declared by WP-13a; written and consumed by WP-14a
+   * (Stop recovery), cleared by WP-13b's `resetSessionScopedState()`.
+   */
+  pendingAbortResume: { readonly kind: "executor" | "planner-review" } | null = null;
+  /**
+   * A resume/continuation segment is pending (sync-v2 §4.9). Declared by
+   * WP-13a; written and consumed by WP-14a, cleared by WP-13b's
+   * `resetSessionScopedState()`.
+   */
+  resumePending = false;
+  /**
+   * Out-of-scope writes recorded by the task tools (sync-v2 §4.9). Declared
+   * by WP-13a; produced by the task tools and surfaced to the Planner by
+   * WP-14a, cleared by WP-13b's `resetSessionScopedState()`.
+   */
+  scopeViolations: readonly { readonly taskId: string; readonly path: string }[] = [];
 
   readonly configStore: ConfigStore;
 

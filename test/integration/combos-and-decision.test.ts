@@ -29,6 +29,8 @@ process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-orch-decision-i
 import { ENTRY_ROLE } from "../../src/core/types.ts";
 import type { OrchestratorConfigFile } from "../../src/core/types.ts";
 import { createOrchestratorExtension } from "../../index.ts";
+import { staticOrchestratorPrompt } from "../../src/core/prompts.ts";
+import { rolePromptOf as staticSectionOf, tailStateOf } from "./tail-state-helpers.ts";
 import {
   createMockPiHarness,
   DEFAULT_EXECUTOR_MODEL,
@@ -58,15 +60,13 @@ after(() => {
   }
 });
 
-/** Observe the live role prompt exactly as a real request would receive it. */
+/**
+ * Observe the live WP-13a tail `<orchestrator-state>` notice exactly as a
+ * real request would receive it. The system section is the byte-invariant
+ * static prompt; decision-layer hints and the role ride the tail (§4.2).
+ */
 async function rolePromptOf(harness: MockPiHarness): Promise<string> {
-  const messages = await harness.emitContextWithSystem([
-    { role: "system", content: "base", sections: {}, timestamp: 0 },
-    { role: "user", content: "probe", timestamp: 1 },
-  ]);
-  const sections = (messages[0] as { sections?: Record<string, unknown> } | undefined)?.sections;
-  const value = sections?.orchestrator_role;
-  return typeof value === "string" ? value : "";
+  return await tailStateOf(harness);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -269,6 +269,7 @@ describe("decision layer on = hint delivery (B8)", () => {
     await harness.dispatchBeforeAgentStart("user", "fix the bug");
     await harness.dispatchAgentStart();
     await harness.dispatchTurnStart();
+    assert.equal(await staticSectionOf(harness), staticOrchestratorPrompt(), "the system section is the static prompt");
     const earlyPrompt = await rolePromptOf(harness);
     assert.equal(earlyPrompt.includes("Decision layer classified this message"), false,
       "the hint must not appear before the classify result arrives");
@@ -305,7 +306,7 @@ describe("decision layer on = hint delivery (B8)", () => {
       harness.getToolContext(),
     );
     const executorPrompt = await rolePromptOf(harness);
-    assert.match(executorPrompt, /## Your role: EXECUTOR/);
+    assert.match(executorPrompt, /<orchestrator-state role="executor"/);
     assert.equal(executorPrompt.includes("Decision layer classified this message"), false,
       "the classify hint must never leak into the executor phase");
   });
@@ -363,7 +364,7 @@ describe("decision layer on = hint delivery (B8)", () => {
     // non-review reader) and be consumed on the next review request.
     await sleep(120);
     const reviewPrompt = await rolePromptOf(harness);
-    assert.match(reviewPrompt, /## Your role: PLANNER/);
+    assert.match(reviewPrompt, /<orchestrator-state role="planner"/);
     assert.ok(
       reviewPrompt.includes("Decision layer reviewed the executor's report"),
       "a late review hint must be consumed during the review phase (A2 fix)",

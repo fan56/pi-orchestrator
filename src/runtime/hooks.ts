@@ -46,14 +46,20 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { buildClosedCardSnapshot, isExecutorFailure } from "../core/fold.ts";
 import type { MutableOrchestratorState, ToolResultLike } from "../core/fold.ts";
-import { plannerDenialReason } from "../core/policy.ts";
-import { NOTICES, renderRoleSystemSection } from "../core/prompts.ts";
+import { plannerDenialReason, effectivePlannerExtraTools } from "../core/policy.ts";
+import {
+  executorStateNotice,
+  NOTICES,
+  plannerStateNotice,
+  staticOrchestratorPrompt,
+} from "../core/prompts.ts";
 import type { RolePromptLimits } from "../core/prompts.ts";
 import { ENTRY_PHASE_SEAL, ENTRY_ROLE, MSG_NOTICE, SUMMARY_MAX_CHARS } from "../core/types.ts";
 import type {
   OrchestratorNoticeDetails,
   OrchestratorReason,
   OrchestratorRole,
+  OrchestratorState,
   PhaseAskBatch,
   PhaseAskItem,
   PhaseCardSnapshot,
@@ -72,6 +78,7 @@ import type { ToolInfoLike } from "./tool-visibility.ts";
 import type { DecisionCaller } from "../core/decision/caller.ts";
 import type { DecisionLog } from "../core/decision/log.ts";
 import { isDurableHost, isFinalReview, reviewContinuationBudget } from "./continuation-budget.ts";
+import { decisionStyleText, styleFromAskStyle } from "../core/decision-style.ts";
 import type { RunInputRecord, SessionRuntime } from "./session-runtime.ts";
 
 // ---------------------------------------------------------------------------
@@ -532,6 +539,66 @@ export function registerOrchestratorHooks(
     };
   }
 
+  /**
+   * WP-13a: the phase-stable tail `<orchestrator-state>` notice for the
+   * current request; `""` while inactive. Views are built from the LIVE
+   * runtime state (design §4.2) and carry every varying number (step cap,
+   * failure threshold, review rounds) so the static section stays
+   * byte-identical for the whole session. Evaluated AFTER the compat-line
+   * `ensureRunStarted` call in `context_with_system`, so queued-input runs
+   * see the folded state. Fields owned by later packages keep their neutral
+   * value with a TODO(WP-14a) marker.
+   */
+  function tailNotice(
+    ctx: ExtensionContext,
+    state: OrchestratorState,
+    hints: { readonly decisionText: string | null },
+  ): string {
+    const role = state.role;
+    if (role === null) return "";
+    const config = runtime.getEffectiveConfig(ctx.cwd);
+    if (role === "planner") {
+      // Session decision style: the first-ask record first, then the
+      // configured `askStyle` (workspace override, then global).
+      const style = runtime.decisionStyle ?? styleFromAskStyle(config.askStyle);
+      const styleText = decisionStyleText(style);
+      const extraTools = effectivePlannerExtraTools(config.plannerExtraTools);
+      return plannerStateNotice({
+        plan: state.plan,
+        reviewRound: state.reviewRound,
+        maxReviewRounds: config.maxReviewRounds,
+        planTruncated: state.planTruncated === true,
+        // The live interrupted invariant (fold: prev executor + user reason,
+        // plan dropped). TODO(WP-14a): also true on a Stop-recovery resume
+        // (pendingAbortResume consumption).
+        interrupted: state.plan === null && state.prev === "executor" && state.reason === "user",
+        // TODO(WP-14a): loop-continue resume flag (previous reply was neither
+        // a handoff nor a delivery).
+        resume: false,
+        // Compat-line field: the durable continuation budget's closing pass.
+        finalReview: runtime.finalReview,
+        ...(styleText !== "" ? { decisionStyleText: styleText } : {}),
+        ...(extraTools.length > 0 ? { extraTools } : {}),
+        // TODO(WP-14a): authoritative `<task_results>` ledger (runtime.taskRun).
+        // Persistent per-phase decision text replaces the v1 one-off slots in
+        // WP-14a; the transient hint consumed above rides the tail meanwhile.
+        ...(hints.decisionText !== null && hints.decisionText !== ""
+          ? { decisionText: hints.decisionText }
+          : {}),
+      });
+    }
+    return executorStateNotice({
+      plan: state.plan ?? "",
+      notes: state.notes ?? null,
+      planTruncated: state.planTruncated === true,
+      // TODO(WP-14a): interrupted-Executor resume lead.
+      resume: false,
+      stepCap: config.executorStepCap,
+      toolFailThreshold: config.toolFailThreshold,
+      // TODO(WP-14a): task graph + execution order from the handed-off plan.
+    });
+  }
+
   function syncHiddenThinking(ctx: ExtensionContext): void {
     runtime.setHiddenThinkingActive(ctx.ui, runtime.getState().role !== null);
   }
@@ -753,6 +820,9 @@ export function registerOrchestratorHooks(
     runtime.previousModel = null;
     runtime.isRunning = false;
     runtime.resetRunTracking();
+    // WP-13a (R-12): feature-line session-scoped fields reset alongside the
+    // compat-line run tracking on every session lifecycle event.
+    runtime.resetFeatureFields();
     lateInputDuringFinalReview = false;
     resetProjection();
 
@@ -779,6 +849,7 @@ export function registerOrchestratorHooks(
     runtime.pendingOff = false;
     runtime.pendingActivate = false;
     runtime.resetRunTracking();
+    runtime.resetFeatureFields();
     // R-3: `lateInputDuringFinalReview` lives in this closure, outside
     // `resetRunTracking()` — a `/tree` during the final review must not carry
     // a stale flag into the next chain's done boundary.
@@ -801,6 +872,7 @@ export function registerOrchestratorHooks(
     runtime.isRunning = false;
     runtime.stepRole = null;
     runtime.resetRunTracking();
+    runtime.resetFeatureFields();
     lateInputDuringFinalReview = false;
     // P1-10: remove the terminal widget so a reload does not stack dock lines.
     if (ctx.mode === "tui") ctx.ui.setWidget("orchestrator:dock", undefined);
@@ -1086,45 +1158,41 @@ export function registerOrchestratorHooks(
     // otherwise be read and silently dropped by an Executor-phase request.
     // Un-consumed hints stay parked and expire at the next turn boundary
     // (classifyUserTurn / prefetchReviewHint null them before re-firing), so
-    // a stale hint can never leak into a later, unrelated prompt.
+    // a stale hint can never leak into a later, unrelated prompt. WP-13a:
+    // the consumed hint rides the tail `<orchestrator-state>` notice (never
+    // the static section); WP-14a replaces the one-off slots with persistent
+    // per-phase decision text.
     const plannerPlanning = state.role === "planner" && state.plan === null;
     const plannerReviewing = state.role === "planner" && state.plan !== null;
-    let reviewHint: string | null = null;
-    let classifyNotice: string | null = null;
-    let goalHint: string | null = null;
+    let decisionText: string | null = null;
     if (plannerReviewing && runtime.decisionReviewHint !== null) {
-      reviewHint = runtime.decisionReviewHint;
+      decisionText = runtime.decisionReviewHint;
       runtime.decisionReviewHint = null;
     }
     if (plannerPlanning) {
       if (runtime.decisionClassifyNotice !== null) {
-        classifyNotice = runtime.decisionClassifyNotice;
+        decisionText = runtime.decisionClassifyNotice;
         runtime.decisionClassifyNotice = null;
       }
       if (runtime.decisionGoalHint !== null) {
-        goalHint = runtime.decisionGoalHint;
+        decisionText =
+          decisionText === null ? runtime.decisionGoalHint : `${decisionText}\n${runtime.decisionGoalHint}`;
         runtime.decisionGoalHint = null;
       }
     }
-    const rolePrompt = renderRoleSystemSection(
-      {
-        ...state,
-        ...(state.role === "planner" && state.plan === null && classifyNotice !== null
-          ? { decisionNotice: classifyNotice }
-          : {}),
-        ...(state.role === "planner" && state.plan === null && goalHint !== null
-          ? { decisionHint: goalHint }
-          : {}),
-        ...(state.role === "planner" && state.plan !== null && reviewHint !== null
-          ? { reviewHint }
-          : {}),
-        // C-07 (design §3.3): the final review adds one closing instruction
-        // to the planner's role section; absent otherwise (byte-identical).
-        ...(runtime.finalReview ? { finalReview: true } : {}),
-      },
-      limits(ctx),
-    );
-    return { messages: projectContextWithSystem(event.messages, { hiddenToolNames: hiddenTools, rolePrompt }) };
+    // WP-13a: the system-prompt section is the byte-invariant static prompt;
+    // every dynamic piece (role, plan, review round, thresholds, hints) rides
+    // the tail notice on the anchor user message. Evaluated AFTER the
+    // compat-line `ensureRunStarted` above (handover contract).
+    const rolePrompt = state.role === null ? "" : staticOrchestratorPrompt();
+    const tailState = tailNotice(ctx, state, { decisionText });
+    return {
+      messages: projectContextWithSystem(event.messages, {
+        hiddenToolNames: hiddenTools,
+        rolePrompt,
+        ...(tailState !== "" ? { tailState } : {}),
+      }),
+    };
   });
 
   // -- per-step events ------------------------------------------------------

@@ -1,9 +1,12 @@
 /**
  * Shared helpers for tail-state tests (design §4.3 / §5, sync-dsh-1.8.1).
  *
- * WP-19 created this file with `withToolsAdded` only; WP-13a appends
- * `rolePromptOf(harness)` and `tailStateOf(harness)` later.
+ * `withToolsAdded` builds real-shape tool declarations (WP-19); `rolePromptOf`
+ * / `tailStateOf` observe a live harness's projected request exactly as a real
+ * provider would see it (WP-13a).
  */
+
+import type { MockPiHarness } from "./harness.ts";
 
 /** Minimal real-shape pi-ai `Tool` declaration. */
 interface DeclaredTool {
@@ -53,4 +56,52 @@ export function withToolsAdded<T extends RoleBearing>(
     timestamp: 0,
   };
   return [head2 as unknown as T, ...(head === undefined ? [] : messages)];
+}
+
+/** Probe context every observer helper sends through the live projection. */
+const PROBE_MESSAGES = [
+  { role: "system", content: "base", sections: {}, timestamp: 0 },
+  { role: "user", content: "probe", timestamp: 1 },
+];
+
+/**
+ * The static `orchestrator_role` section the projected request carries.
+ * Since WP-13a this is the byte-invariant static prompt; `""` while inactive.
+ */
+export async function rolePromptOf(harness: MockPiHarness): Promise<string> {
+  const messages = await harness.emitContextWithSystem(PROBE_MESSAGES.map((m) => ({ ...m })));
+  const sections = (messages[0] as { sections?: Record<string, unknown> } | undefined)?.sections;
+  const value = sections?.orchestrator_role;
+  return typeof value === "string" ? value : "";
+}
+
+/** Text of every text block of the projected request, last message first. */
+function textBlocksFromEnd(messages: readonly unknown[]): string[] {
+  const blocks: string[] = [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index] as { content?: unknown } | undefined;
+    const content = message?.content;
+    if (typeof content === "string") {
+      blocks.push(content);
+      continue;
+    }
+    if (!Array.isArray(content)) continue;
+    for (const block of content as { type?: unknown; text?: unknown }[]) {
+      if (block?.type === "text" && typeof block.text === "string") blocks.push(block.text);
+    }
+  }
+  return blocks;
+}
+
+/**
+ * The tail `<orchestrator-state>` notice carried by the projected request's
+ * anchor message (the last text-bearing user message); `""` when no tail is
+ * attached (inactive session or no anchor).
+ */
+export async function tailStateOf(harness: MockPiHarness): Promise<string> {
+  const messages = await harness.emitContextWithSystem(PROBE_MESSAGES.map((m) => ({ ...m })));
+  for (const text of textBlocksFromEnd(messages)) {
+    if (text.includes("<orchestrator-state")) return text;
+  }
+  return "";
 }

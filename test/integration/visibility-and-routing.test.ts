@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createOrchestratorExtension } from "../../index.ts";
+import { staticOrchestratorPrompt } from "../../src/core/prompts.ts";
 import { ENTRY_ROLE, MSG_NOTICE } from "../../src/core/types.ts";
 import {
   createMockPiHarness,
@@ -100,6 +101,24 @@ function roleSection(messages: readonly unknown[]): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+/** WP-13a: the tail `<orchestrator-state>` block on the anchor user message ("" when absent). */
+function tailOf(messages: readonly unknown[]): string {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index] as { role?: unknown; content?: unknown } | undefined;
+    if (message?.role !== "user") continue;
+    if (typeof message.content === "string" && message.content.includes("<orchestrator-state")) {
+      return message.content;
+    }
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content as { type?: unknown; text?: unknown }[]) {
+      if (block?.type === "text" && typeof block.text === "string" && block.text.includes("<orchestrator-state")) {
+        return block.text;
+      }
+    }
+  }
+  return "";
+}
+
 async function activate(harness: MockPiHarness): Promise<void> {
   await harness.runCommand("orchestrator", "on");
   assert.equal(harness.currentModelModel?.provider, "orchestrator");
@@ -170,7 +189,8 @@ test("Planner: all four tools visible and orchestrator_role section injected int
       [...OWNED_TOOLS.map((name) => ({ name })), { name: "read" }].map((item) => item.name),
     );
     const section = roleSection(messages);
-    assert.ok(section !== undefined && section.includes("## Your role: PLANNER"));
+    assert.equal(section, staticOrchestratorPrompt(), "the system section is the static prompt");
+    assert.ok(tailOf(messages).includes('<orchestrator-state role="planner"'), "the planner role rides the tail");
 
     assert.equal(harness.setActiveToolsCallCount, 0);
   } finally {
@@ -192,7 +212,8 @@ test("Executor: only orchestrator_handoff disappears from toolsAdded", async () 
       assert.ok(names.includes(name), `${name} must stay visible to the Executor`);
     }
     const section = roleSection(messages);
-    assert.ok(section !== undefined && section.includes("## Your role: EXECUTOR"));
+    assert.equal(section, staticOrchestratorPrompt(), "the system section is the static prompt");
+    assert.ok(tailOf(messages).includes('<orchestrator-state role="executor"'), "the executor role rides the tail");
 
     assert.equal(harness.setActiveToolsCallCount, 0);
   } finally {
@@ -222,7 +243,8 @@ test("Review after agent_before_settle: orchestrator_handoff reappears on the fi
     const messages = await harness.emitContextWithSystem(requestMessages());
     assert.ok(declaredToolNames(messages, 0).includes("orchestrator_handoff"));
     const section = roleSection(messages);
-    assert.ok(section !== undefined && section.includes("## Your role: PLANNER"));
+    assert.equal(section, staticOrchestratorPrompt(), "the system section is the static prompt");
+    assert.ok(tailOf(messages).includes('<orchestrator-state role="planner"'), "the planner role rides the tail");
 
     assert.equal(harness.setActiveToolsCallCount, 0);
   } finally {
