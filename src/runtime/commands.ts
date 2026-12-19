@@ -23,6 +23,7 @@ import { ENTRY_ROLE } from "../core/types.ts";
 import { validateEffectiveConfig, VIRTUAL_MODEL_ID, VIRTUAL_PROVIDER } from "../core/config-model.ts";
 import type { DecisionStats } from "../core/decision/caller.ts";
 import type { SessionRuntime } from "./session-runtime.ts";
+import { isDurableHost, reviewContinuationBudget } from "./continuation-budget.ts";
 import {
   switchToPhysicalFallback,
   switchToVirtualModel,
@@ -163,6 +164,25 @@ function statusText(pi: ExtensionAPI, runtime: SessionRuntime, ctx: ExtensionCon
       ? "Cache-miss notices are enabled; you can turn them off in /settings."
       : "Model switches may show cache-miss notices; they can be turned off in /settings.",
   );
+  // Host-dependent tail (C-11): observed values only, never guessed from the
+  // host name (`isDurableHost` reads the env fresh on every call).
+  const durable = isDurableHost(process.env);
+  if (durable) {
+    lines.push("Host: pi-durable-tui");
+  }
+  lines.push(
+    runtime.toolRendererEngaged
+      ? "Tool folding: engaged"
+      : "Tool folding: not engaged (host renders tool rows)",
+  );
+  const continuationBudget = reviewContinuationBudget({
+    used: runtime.chainContinues,
+    queuedInputs: runtime.queuedInputsInChain,
+    durable,
+  });
+  if (continuationBudget !== Number.POSITIVE_INFINITY) {
+    lines.push(`Continuations: ${runtime.chainContinues}/${continuationBudget}`);
+  }
   return lines.join("\n");
 }
 

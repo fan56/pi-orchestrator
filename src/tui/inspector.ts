@@ -32,6 +32,7 @@ import type {
   OrchestratorRole,
 } from "../core/types.ts";
 import type { SessionRuntime } from "../runtime/session-runtime.ts";
+import { isDurableHost, reviewContinuationBudget } from "../runtime/continuation-budget.ts";
 import { clipAndColor, clipPlain, displayWidth, flattenMarkdown, formatClock, formatDuration, wrapLine } from "./text.ts";
 import type { SemanticStyle, TuiStyleTheme } from "./theme.ts";
 import { bold, dimStyle, fg, textStyle } from "./theme.ts";
@@ -238,6 +239,23 @@ export function buildInspectorTabs(
     `Session stats: steps=${state.sessionSteps}  tools=${state.sessionActivity.toolCalls}` +
       `  failures=${state.sessionActivity.toolFailures}  handoffs=${handoffs}`,
   ];
+  // Host-dependent tail (C-11): observed values only, never guessed from the
+  // host name (`isDurableHost` reads the env fresh on every call).
+  const durable = isDurableHost(process.env);
+  if (durable) timelineTab.push("Host: pi-durable-tui");
+  timelineTab.push(
+    runtime.toolRendererEngaged
+      ? "Tool folding: engaged"
+      : "Tool folding: not engaged (host renders tool rows)",
+  );
+  const continuationBudget = reviewContinuationBudget({
+    used: runtime.chainContinues,
+    queuedInputs: runtime.queuedInputsInChain,
+    durable,
+  });
+  if (continuationBudget !== Number.POSITIVE_INFINITY) {
+    timelineTab.push(`Continuations: ${runtime.chainContinues}/${continuationBudget}`);
+  }
   // Architecture §6.4: current-turn tool frequency, most-called first.
   const byTool = Object.entries(state.activity.byTool)
     .filter(([, count]) => Number.isFinite(count) && count > 0)
