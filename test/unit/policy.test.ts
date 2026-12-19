@@ -194,7 +194,7 @@ describe("plannerDenialReason - topic payload guards", () => {
 // ---------------------------------------------------------------------------
 
 describe("NOTICES", () => {
-  test("exposes the ten notice kinds with English text", () => {
+  test("exposes the eleven notice kinds with English text", () => {
     assert.deepEqual(Object.keys(NOTICES), [
       "handoff",
       "review",
@@ -206,6 +206,7 @@ describe("NOTICES", () => {
       "resume",
       "interceptQuestions",
       "resumeLead",
+      "finalReview",
     ]);
     for (const text of [
       NOTICES.handoff,

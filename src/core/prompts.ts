@@ -65,6 +65,12 @@ export interface RolePromptState {
   readonly decisionNotice?: string;
   /** The decision layer's goal hint (from `runtime.decisionGoalHint`). */
   readonly decisionHint?: string;
+  /**
+   * Durable continuation budget reached (design §3.3): this review is the
+   * closing pass — `orchestrator_handoff` is closed, end with a final answer.
+   * Absent (stable hosts) renders nothing.
+   */
+  readonly finalReview?: boolean;
 }
 
 /** Effective numeric Guardrails from the resolved configuration. */
@@ -102,6 +108,9 @@ export const NOTICES = {
   /** Lead line for the executor tail notice when the loop resumes an interrupted Executor run. */
   resumeLead:
     "Resume: the previous Executor run was interrupted before the work was done. Continue from the first task or step that is not `completed`; do not redo work that is already done.",
+  /** Boundary notice entering the durable continuation budget's final review round (design §3.3). */
+  finalReview:
+    "Host continuation limit reached: this is the final review round. Do not call orchestrator_handoff — verify the work against the plan, then report the outcome to the user.",
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -231,6 +240,11 @@ export function plannerSection(state: RolePromptState, limits: RolePromptLimits)
   } else {
     parts.push(
       "- **Send back** — if the work falls short, call `orchestrator_handoff(plan, notes)` with the same or a lightly amended Plan and precise notes on what fails. Do not redo the work yourself.",
+    );
+  }
+  if (state.finalReview === true) {
+    parts.push(
+      "- **Final review** — the host continuation limit is reached: this is the closing pass and `orchestrator_handoff` is closed for this task. Verify the work against the Plan and give the user the final answer now (what changed, how it was verified, what remains open).",
     );
   }
   return parts.join("\n");
@@ -436,10 +450,11 @@ function clampStr(value: string | null | undefined, limit: number): string {
 /**
  * Format task results as bounded, valid JSON for `<task_results>` injection.
  * Trimmed progressively (summary 300 → 140 → 60 → empty, then filesChanged /
- * scopeViolations narrowed) until the payload fits `budgetChars`; the output
- * is always valid JSON. Defined here (not in task-ledger.ts) so WP-01 stays
- * independent of the parallel ledger package; later packages import it from
- * this module.
+ * scopeViolations narrowed) until the payload fits `budgetChars`; when even
+ * the smallest form would still overflow (very many extreme tasks), a final
+ * floor keeps only each task's `id` and `status`. The output is always valid
+ * JSON. Defined here (not in task-ledger.ts) so WP-01 stays independent of
+ * the parallel ledger package; later packages import it from this module.
  */
 export function formatTaskResultsForNotice(
   results: readonly TaskResultSummary[],
@@ -474,7 +489,19 @@ export function formatTaskResultsForNotice(
     json = JSON.stringify(entries);
     if (json.length <= budgetChars) return json;
   }
-  return json;
+  // Final floor: with enough extreme tasks even the empty-summary form can
+  // exceed the budget — degrade to bare id + status. The three emptied
+  // summary/filesChanged/scopeViolations placeholders keep the documented
+  // trim-ladder endpoint shape; the output stays valid JSON.
+  return JSON.stringify(
+    results.map((r) => ({
+      id: r.id,
+      status: r.status,
+      summary: "",
+      filesChanged: [],
+      scopeViolations: [],
+    })),
+  );
 }
 
 function extraToolsLines(extraTools: readonly string[] | undefined): string[] {

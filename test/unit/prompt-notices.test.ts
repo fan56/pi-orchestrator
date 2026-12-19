@@ -427,3 +427,45 @@ describe("renderRoleSystemSection - golden outputs", () => {
     assert.equal(text, GOLDEN_INACTIVE);
   });
 });
+
+// C-07 final floor: with 40 extreme tasks every trim stage still exceeds the
+// budget, so each task degrades to id + status (plus the emptied
+// summary/filesChanged/scopeViolations placeholders of the trim-ladder
+// endpoint shape) and the output stays valid JSON within the budget.
+describe("formatTaskResultsForNotice - final floor", () => {
+  test("40 extreme tasks degrade to id + status and stay within the budget", () => {
+    const results = Array.from({ length: 40 }, (_, i) =>
+      taskResult({
+        id: `task-${String(i).padStart(2, "0")}`,
+        title: "An extremely long descriptive task title that keeps going and going".repeat(2),
+        status: i % 2 === 0 ? "completed" : "failed",
+        filesChanged: Array.from({ length: 20 }, (_, j) => `src/very/deep/module/segment/file-${i}-${j}.ts`),
+        verify: { cmd: "npm run test:unit -- --suite=everything --reporter=tap --color".repeat(2), passed: false },
+        summary: "A very long summary of everything that happened during this task. ".repeat(6),
+        error: "E2BIG: combined output of the verification run exceeded every reasonable limit. ".repeat(5),
+        scopeViolations: Array.from({ length: 10 }, (_, j) => `outside/scope/dir-${i}-${j}/file.ts`),
+      }),
+    );
+    const json = formatTaskResultsForNotice(results);
+    assert.ok(
+      json.length <= TASK_RESULTS_NOTICE_BUDGET,
+      `expected <= ${TASK_RESULTS_NOTICE_BUDGET} chars, got ${json.length}`,
+    );
+    const entries = JSON.parse(json) as Array<{
+      id: string;
+      status: string;
+      summary: string;
+      filesChanged: string[];
+      scopeViolations: string[];
+    }>;
+    assert.equal(entries.length, 40);
+    for (const [index, entry] of entries.entries()) {
+      assert.deepEqual(Object.keys(entry).sort(), ["filesChanged", "id", "scopeViolations", "status", "summary"]);
+      assert.equal(entry.id, `task-${String(index).padStart(2, "0")}`);
+      assert.equal(entry.status, index % 2 === 0 ? "completed" : "failed");
+      assert.equal(entry.summary, "");
+      assert.deepEqual(entry.filesChanged, []);
+      assert.deepEqual(entry.scopeViolations, []);
+    }
+  });
+});

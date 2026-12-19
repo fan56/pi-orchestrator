@@ -71,7 +71,7 @@ import {
 import type { ToolInfoLike } from "./tool-visibility.ts";
 import type { DecisionCaller } from "../core/decision/caller.ts";
 import type { DecisionLog } from "../core/decision/log.ts";
-import { isDurableHost } from "./continuation-budget.ts";
+import { isDurableHost, isFinalReview, reviewContinuationBudget } from "./continuation-budget.ts";
 import type { SessionRuntime } from "./session-runtime.ts";
 
 // ---------------------------------------------------------------------------
@@ -202,6 +202,30 @@ function assistantSignature(message: unknown): string {
 
 /** P2-7: keep the live projection de-dup indexes bounded in long sessions. */
 const PROJECTION_CAP = 2000;
+
+/**
+ * C-07 (design §3.3, §7 open question 1): continuations kept in reserve for
+ * messages the user may send during the final review. Each busy-time input
+ * already conservatively reserves one continuation (it is added to
+ * `queuedInputs` in the budget decision). Default 0: every continuation the
+ * budget allows goes to a review round. Setting this to 1 tightens the budget
+ * by one more, so the final review starts one round earlier and a spare
+ * continuation remains for a late input — on the durable common path that
+ * leaves only 4 review rounds instead of 5.
+ */
+const LATE_INPUT_RESERVE = 0;
+
+/** C-07 (design §3.3): one-shot UI warning when the final review starts. */
+const FINAL_REVIEW_UI_NOTICE =
+  "Orchestrator: host continuation limit reached. Starting the final review round; handoff is closed for this task.";
+
+/** C-07 (design §3.3): one-shot UI warning for an input sent during the final review. */
+const LATE_INPUT_UI_NOTICE =
+  "Orchestrator: host continuation limit reached. The message sent during the final review was not run; send it again.";
+
+/** C-07 (design §3.3): tool_call denial while the final review is running. */
+const FINAL_REVIEW_HANDOFF_BLOCK =
+  "Review round limit reached (host continuation limit); report the outcome to the user.";
 
 function capProjection(index: Set<string>): void {
   if (index.size <= PROJECTION_CAP) return;
@@ -420,6 +444,10 @@ export function registerOrchestratorHooks(
   const STREAM_PREVIEW_INTERVAL_MS = 80;
   let lastStreamPreviewAt = 0;
   let pendingStreamDelta = "";
+  // C-07 (design §3.3): set by the `input` listener when a message arrives
+  // while `runtime.finalReview` is up; consumed (and cleared) at the
+  // budget-exhausted done boundary. Cleared wherever finalReview clears.
+  let lateInputDuringFinalReview = false;
 
   function resetProjection(): void {
     projectedAssistant.clear();
@@ -631,6 +659,7 @@ export function registerOrchestratorHooks(
     // reopens handoff.
     runtime.userTurnInRun = true;
     runtime.finalReview = false;
+    lateInputDuringFinalReview = false;
     // Decision layer: classify + goal-check the incoming turn. Fire-and-
     // forget — the loop's timing never depends on the decision model.
     classifyUserTurn(prompt);
@@ -684,6 +713,7 @@ export function registerOrchestratorHooks(
     runtime.previousModel = null;
     runtime.isRunning = false;
     runtime.resetRunTracking();
+    lateInputDuringFinalReview = false;
     resetProjection();
 
     await callbacks.probeOptionalTools(ctx);
@@ -968,6 +998,11 @@ export function registerOrchestratorHooks(
     if (runtime.pendingOff) {
       return undefined;
     }
+    // C-07 (design §3.3): a message sent while the final review is running
+    // cannot be run — the chain has no continuation left, and the durable
+    // host drops the queued input at the final boundary. Remember it so the
+    // done boundary can tell the user once to send it again.
+    if (runtime.finalReview) lateInputDuringFinalReview = true;
     runtime.pendingRunInput = { text: event.text, source: event.source, at: Date.now() };
     runtime.queuedInputsInChain += 1;
     return undefined;
@@ -1030,6 +1065,9 @@ export function registerOrchestratorHooks(
         ...(state.role === "planner" && state.plan !== null && reviewHint !== null
           ? { reviewHint }
           : {}),
+        // C-07 (design §3.3): the final review adds one closing instruction
+        // to the planner's role section; absent otherwise (byte-identical).
+        ...(runtime.finalReview ? { finalReview: true } : {}),
       },
       limits(ctx),
     );
@@ -1132,6 +1170,13 @@ export function registerOrchestratorHooks(
       return { block: true, reason: "orchestrator_handoff is only available to Planner." };
     }
 
+    // C-07 (design §3.3): during the final review the chain has no
+    // continuation left, so a handoff could never be answered. Hard gate on
+    // both hosts (tool_call is bridged by stable and durable alike).
+    if (runtime.finalReview && effectiveRole === "planner" && event.toolName === "orchestrator_handoff") {
+      return { block: true, reason: FINAL_REVIEW_HANDOFF_BLOCK };
+    }
+
     if (state.role !== null) runtime.registerMutedToolCall(event.toolCallId, event.toolName);
     return undefined;
   });
@@ -1224,6 +1269,7 @@ export function registerOrchestratorHooks(
     if (runtime.pendingOff) {
       runtime.pendingOff = false;
       runtime.finalReview = false;
+      lateInputDuringFinalReview = false;
       const offData = roleData(null, "off", {
         plan: null,
         notes: null,
@@ -1338,6 +1384,22 @@ export function registerOrchestratorHooks(
         // next segment's compensation must therefore drop any busy-time marker
         // the steer already digested (no `user` entry); the budget it spends
         // is counted here and spent by C-07.
+        // C-07 (design §3.3, R2): the ONLY continue:true return point decides
+        // the final review FIRST. isFinalReview reads the PRE-increment count
+        // (`used + 1 >= budget`): when this upcoming continuation is the last
+        // one the budget allows, the boundary still runs the review, but the
+        // chain afterwards goes through the done branch with continue:false
+        // and never requests a continuation the durable host would reject
+        // with `continuation limit reached (5)`.
+        const finalRound = isFinalReview({
+          used: runtime.chainContinues,
+          queuedInputs: runtime.queuedInputsInChain + LATE_INPUT_RESERVE,
+          durable: isDurableHost(process.env),
+        });
+        if (finalRound) {
+          runtime.finalReview = true;
+          ctx.ui.notify(FINAL_REVIEW_UI_NOTICE, "warning");
+        }
         runtime.ownContinuationPending = true;
         runtime.chainContinues += 1;
         const noticeDetails: OrchestratorNoticeDetails =
@@ -1351,7 +1413,9 @@ export function registerOrchestratorHooks(
             ? NOTICES.toolFailures(state.consecutiveFailures)
             : guardrail === "progress"
               ? NOTICES.progress(state.executorSteps)
-              : NOTICES.review;
+              : finalRound
+                ? NOTICES.finalReview
+                : NOTICES.review;
         return {
           entries: [
             {
@@ -1379,11 +1443,32 @@ export function registerOrchestratorHooks(
 
       if (state.plan !== null && state.reason !== "done") {
         // Design §2: the chain reached done — a final-review flag ends here.
+        // A message sent during the final review is reported once below (it
+        // is only actually lost when the budget is spent and the host drops
+        // the queued input at this boundary).
+        const lateInputReport = lateInputDuringFinalReview;
         runtime.finalReview = false;
+        lateInputDuringFinalReview = false;
         const durationMs =
           state.turnStartedAt === null || state.turnStartedAt <= 0
             ? undefined
             : Math.max(0, Date.now() - state.turnStartedAt);
+        const doneEntry = roleData(
+          "planner",
+          "done",
+          {
+            plan: state.plan,
+            notes: state.notes,
+            reviewRound: state.reviewRound,
+            prev: "planner",
+            selection: selectRoute(config.planner),
+            phase: state.activity,
+            phaseSteps: state.turnSteps,
+            aborted: false,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            summary: capText(state.lastStepText, SUMMARY_MAX_CHARS),
+          }
+        );
         runtime.stageBoundaryTransition({
           role: "planner",
           reason: "done",
@@ -1391,29 +1476,28 @@ export function registerOrchestratorHooks(
           notes: state.notes,
           reviewRound: state.reviewRound,
         });
+        // C-07 (design §3.3): with the durable budget spent, the host rejects
+        // this boundary's continuation accounting (pendingInputs + full
+        // count) BEFORE appending boundary drafts, which would drop the done
+        // role entry entirely. pi.appendEntry is a synchronous in-memory
+        // append whose persistence is fire-and-forget (R5), so the entry is
+        // written directly and this boundary returns no drafts — everything
+        // above that could throw has already run.
+        const budgetSpent =
+          isDurableHost(process.env) &&
+          runtime.chainContinues >=
+            reviewContinuationBudget({
+              used: runtime.chainContinues,
+              queuedInputs: runtime.queuedInputsInChain + LATE_INPUT_RESERVE,
+              durable: true,
+            });
+        if (budgetSpent) {
+          pi.appendEntry(ENTRY_ROLE, doneEntry);
+          if (lateInputReport) ctx.ui.notify(LATE_INPUT_UI_NOTICE, "warning");
+          return { entries: [], continue: false };
+        }
         return {
-          entries: [
-            {
-              type: "custom",
-              customType: ENTRY_ROLE,
-              data: roleData(
-                "planner",
-                "done",
-                {
-                  plan: state.plan,
-                  notes: state.notes,
-                  reviewRound: state.reviewRound,
-                  prev: "planner",
-                  selection: selectRoute(config.planner),
-                  phase: state.activity,
-                  phaseSteps: state.turnSteps,
-                  aborted: false,
-                  ...(durationMs !== undefined ? { durationMs } : {}),
-                  summary: capText(state.lastStepText, SUMMARY_MAX_CHARS),
-                }
-              ),
-            },
-          ],
+          entries: [{ type: "custom", customType: ENTRY_ROLE, data: doneEntry }],
           continue: false,
         };
       }
@@ -1461,6 +1545,7 @@ export function registerOrchestratorHooks(
     runtime.ownContinuationPending = false;
     runtime.userTurnInRun = false;
     runtime.finalReview = false;
+    lateInputDuringFinalReview = false;
     runtime.chainContinues = 0;
     runtime.queuedInputsInChain = 0;
     runtime.carriedRunInput = runtime.pendingRunInput;
