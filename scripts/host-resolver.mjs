@@ -131,6 +131,57 @@ export function resolvePiCliEntry(pkgDir) {
   return entry;
 }
 
+const DURABLE_PKG_NAME = "@aiwayds/pi-durable-tui";
+const DURABLE_BUNDLE_CLI = join("bundle", "cli.js");
+
+/**
+ * Resolve the `pi-durable-tui` CLI entry script inside its package directory.
+ * Prefers the package `bin` entry and falls back to the conventional
+ * `bundle/cli.js` self-contained bundle. Deliberately does not touch
+ * `isHostPkgDir` / `HOST_DECLARATION_MAP`: the durable host is only ever a
+ * spawn target, never a module/type provider.
+ */
+export function resolveDurableCliEntry(pkgDir) {
+  if (typeof pkgDir !== "string" || pkgDir === "") {
+    throw new Error("[host-resolver] resolveDurableCliEntry requires a package directory.");
+  }
+  try {
+    const pkg = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+    const bin = typeof pkg?.bin === "string"
+      ? pkg.bin
+      : pkg?.bin?.[DURABLE_PKG_NAME] ?? Object.values(pkg?.bin ?? {})[0];
+    if (typeof bin === "string" && bin !== "") {
+      const entry = join(pkgDir, bin);
+      if (existsSync(entry)) return entry;
+    }
+  } catch {
+    // Missing or unreadable package.json: fall through to the bundle path.
+  }
+  const fallback = join(pkgDir, DURABLE_BUNDLE_CLI);
+  if (!existsSync(fallback)) {
+    throw new Error(
+      `[host-resolver] Cannot resolve a ${DURABLE_PKG_NAME} CLI entry in ${pkgDir}. ` +
+        `Expected a package "bin" entry or ${DURABLE_BUNDLE_CLI}.`,
+    );
+  }
+  return fallback;
+}
+
+/**
+ * CLI arguments for a smoke `--mode rpc` run against a host CLI entry.
+ * `--no-session` is appended only for the upstream host: the durable host
+ * always persists a session, so the smoke harness isolates it through a
+ * temporary `PI_CODING_AGENT_DIR` instead of relying on that flag.
+ */
+export function smokeRpcArgs(extDir, extraExtensions, { durable = false } = {}) {
+  return [
+    "-e", extDir,
+    ...extraExtensions.flatMap((path) => ["-e", path]),
+    ...(durable ? [] : ["--no-session"]),
+    "--mode", "rpc",
+  ];
+}
+
 /**
  * The five host declaration files. The per-package tails (`dist/index.d.ts`,
  * `build/index.d.mts`) mirror the exact relative subpaths previously hard-coded

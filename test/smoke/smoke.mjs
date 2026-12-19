@@ -5,6 +5,11 @@
  *
  * Run: node test/smoke/smoke.mjs
  *
+ * With `PI_SMOKE_HOST_BIN=<host CLI entry|package dir>` set, Proof A runs the
+ * durable variant against that host (e.g. pi-durable-tui) instead of the
+ * upstream CLI; `--no-session` is upstream-only and the durable host is
+ * isolated through a temporary `PI_CODING_AGENT_DIR`.
+ *
  * Three independent proofs:
  *   A. Real `pi --mode rpc`: extension load, model/command catalog, sibling
  *      coexistence, `/orchestrator status`, `/orchestrator off` no-op.
@@ -28,17 +33,21 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import {
+  resolveDurableCliEntry,
   resolveHostDepDir,
   resolveHostPkgDir,
   resolvePiCliEntry,
+  smokeRpcArgs,
 } from "../../scripts/host-resolver.mjs";
 
 const REPO = resolve(import.meta.dirname, "../..");
@@ -59,6 +68,30 @@ const SIBLINGS = (process.env.PI_SMOKE_SIBLINGS ?? "")
   .split(/[,:]/)
   .map((entry) => entry.trim())
   .filter(Boolean);
+
+// Optional non-upstream host (C-04): PI_SMOKE_HOST_BIN points at the host CLI
+// entry script (still executed with node) or at a host package directory
+// (resolved through resolveDurableCliEntry). When set, Proof A runs the
+// durable variant against that host; Proof C is skipped because its stub
+// provider registers classes imported from the upstream pi-ai dist.
+function resolveSmokeHostBin(value) {
+  let stat;
+  try {
+    stat = statSync(value);
+  } catch {
+    // Treated as neither file nor directory below.
+  }
+  if (stat?.isFile()) return resolve(value);
+  if (stat?.isDirectory()) return resolveDurableCliEntry(resolve(value));
+  throw new Error(
+    `[smoke] PI_SMOKE_HOST_BIN is set to ${value}, but it is neither an existing file nor a directory.`,
+  );
+}
+let DURABLE_ENTRY;
+if (process.env.PI_SMOKE_HOST_BIN !== undefined && process.env.PI_SMOKE_HOST_BIN !== "") {
+  DURABLE_ENTRY = resolveSmokeHostBin(process.env.PI_SMOKE_HOST_BIN);
+}
+const DURABLE_HOST = DURABLE_ENTRY !== undefined;
 
 const ROOT = mkdtempSync(join(tmpdir(), "pi-orchestrator-smoke-"));
 process.on("exit", () => {
@@ -234,14 +267,18 @@ function startTimerTracking() {
 // Proof A — real `pi --mode rpc`
 // ---------------------------------------------------------------------------
 function rpcRun(agentDir, extraExtensions) {
-  const args = [
-    "-e", EXT_DIR,
-    ...extraExtensions.flatMap((path) => ["-e", path]),
-    "--no-session", "--mode", "rpc",
-  ];
-  const child = spawn(PI, [PI_ENTRY, ...args], {
+  // PI_CODING_AGENT_DIR always points at a temp dir built by this script; for
+  // the durable host this is mandatory because it persists a session on every
+  // start (and PI_OFFLINE keeps its startup update check off the network).
+  const args = smokeRpcArgs(EXT_DIR, extraExtensions, { durable: DURABLE_HOST });
+  const entry = DURABLE_HOST ? DURABLE_ENTRY : PI_ENTRY;
+  const child = spawn(PI, [entry, ...args], {
     cwd: agentDir,
-    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+    env: {
+      ...process.env,
+      PI_CODING_AGENT_DIR: agentDir,
+      ...(DURABLE_HOST ? { PI_OFFLINE: "1" } : {}),
+    },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let stdout = "";
@@ -287,7 +324,54 @@ function rpcRun(agentDir, extraExtensions) {
   });
 }
 
+// Real (~/.pi) durable session directory, used to verify that the durable
+// host never escapes the temporary PI_CODING_AGENT_DIR built by this script.
+function realDurableSessionsDir() {
+  return join(homedir(), ".pi", "agent", "experimental", "durable-tui-sessions");
+}
+function listRealDurableSessions() {
+  try {
+    return readdirSync(realDurableSessionsDir()).sort();
+  } catch {
+    return [];
+  }
+}
+
+// Proof A durable variant (C-04): same RPC surface against the
+// pi-durable-tui host, which always persists a session on start. Assertions
+// mirror the upstream Proof A load/catalog/command checks plus the isolation
+// guard on the real ~/.pi durable session directory.
+async function proofADurable() {
+  section("Proof A (durable host) — real durable CLI (--mode rpc) load, catalog, orchestrator commands");
+  const rpcConfig = makeOrchestratorConfig(
+    { provider: "smoke", id: "planner-smoke" },
+    { provider: "smoke", id: "executor-smoke" },
+  );
+  const sessionsBefore = listRealDurableSessions();
+  const run = await rpcRun(makeAgentDir("rpc-durable", rpcConfig), []);
+  const sessionsAfter = listRealDurableSessions();
+  const newSessions = sessionsAfter.filter((name) => !sessionsBefore.includes(name));
+
+  expect("A1 durable rpc exits 0 and stderr has zero error/warning/peerDeps", run.exitCode === 0 && !/(error|warning|failed|peerDependencies)/i.test(run.stderr), `exit=${run.exitCode} stderr=${JSON.stringify(run.stderr.slice(0, 300))}`);
+  expect("A2 durable rpc reports zero extension_error/error events", !run.events.some((event) => event.type === "extension_error" || event.type === "error"), `events=${run.events.length} nonJson=${run.nonJson.length}`);
+  const singleModels = run.byId.get("models")?.data?.models ?? [];
+  expect("A3 orchestrator/orchestrator present in the durable model catalog", singleModels.some((model) => model.provider === "orchestrator" && model.id === "orchestrator"), `models=${singleModels.length}`);
+  const singleCommands = run.byId.get("commands")?.data?.commands ?? [];
+  expect("A4 /orchestrator present in the durable command list", singleCommands.some((command) => command.name === "orchestrator"), `commands=${singleCommands.length}`);
+  const statusNotice = run.events.find((event) => event.type === "extension_ui_request" && event.method === "notify" && typeof event.message === "string" && event.message.includes("Orchestrator:"));
+  expect("A5 /orchestrator status responds normally over durable RPC", Boolean(statusNotice), statusNotice?.message?.split("\n")[0] ?? "no notify event");
+  const offNotice = run.events.find((event) =>
+    event.type === "extension_ui_request" && event.method === "notify" &&
+    typeof event.message === "string" && event.message.includes("already inactive"));
+  expect("A6 inactive /orchestrator off returns already inactive", Boolean(offNotice), offNotice?.message?.split("\n")[0] ?? "no notify event");
+  expect("A7 no new session directory under the real ~/.pi durable-tui-sessions", newSessions.length === 0, `added=${JSON.stringify(newSessions)} before=${sessionsBefore.length} after=${sessionsAfter.length}`);
+}
+
 async function proofA() {
+  if (DURABLE_HOST) {
+    await proofADurable();
+    return;
+  }
   section("Proof A — real pi CLI (--mode rpc) load, catalog, sibling coexistence");
   // Self-contained config: Proof A checks load/catalog/commands only and never
   // resolves routes against the host model catalog.
@@ -1112,7 +1196,7 @@ function writeStubProvider() {
 
 const PYTHON_PTY = String.raw`
 import os, pty, subprocess, select, struct, fcntl, termios, time, json, signal, sys, re
-agent_dir, mode, stub_ext, node_bin, pi_cli, ext_dir = sys.argv[1:7]
+agent_dir, mode, stub_ext, node_bin, pi_cli, ext_dir, allow_no_session = sys.argv[1:8]
 with open(os.path.join(agent_dir, "settings.json"), "w") as handle:
     json.dump({"tuiMode": mode, "quietStartup": True}, handle)
 steps = {"steps": [
@@ -1129,8 +1213,10 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
 env = os.environ.copy()
 env["PI_CODING_AGENT_DIR"] = agent_dir
 env["TERM"] = "xterm-256color"
+agent_cmd = [node_bin, pi_cli, "-e", stub_ext, "-e", ext_dir]
+if allow_no_session == "1": agent_cmd.append("--no-session")
 process = subprocess.Popen(
-    [node_bin, pi_cli, "-e", stub_ext, "-e", ext_dir, "--no-session"],
+    agent_cmd,
     stdin=slave, stdout=slave, stderr=slave, cwd=agent_dir, env=env, close_fds=True)
 os.close(slave)
 output = bytearray()
@@ -1221,7 +1307,7 @@ print("SMOKE_RESULT:" + json.dumps(result))
 `;
 
 function ptyRun(mode, agentDir, stubPath) {
-  const result = spawnSync("python3", ["-c", PYTHON_PTY, agentDir, mode, stubPath, PI, PI_ENTRY, EXT_DIR], {
+  const result = spawnSync("python3", ["-c", PYTHON_PTY, agentDir, mode, stubPath, PI, DURABLE_HOST ? DURABLE_ENTRY : PI_ENTRY, EXT_DIR, DURABLE_HOST ? "0" : "1"], {
     encoding: "utf8",
     timeout: 60_000,
     env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
@@ -1285,7 +1371,16 @@ async function main() {
   if (should("ask")) await proofBAsk();
   if (should("guard")) await proofBGuard();
   if (should("config")) await proofBConfig();
-  if (should("C")) await proofC();
+  if (should("C")) {
+    // The Proof C stub provider imports stream classes from the upstream
+    // pi-ai dist and registers them via registerProvider; that path is not
+    // verified under the durable host (design C-04 / C-10), so it is skipped.
+    if (DURABLE_HOST) {
+      process.stdout.write("SKIP  Proof C interactive PTY (stub provider is not verified under the durable host)\n");
+    } else {
+      await proofC();
+    }
+  }
 
   section("Summary");
   const failed = checks.filter((check) => !check.ok);
