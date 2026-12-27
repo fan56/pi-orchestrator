@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/pi-orchestrator",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Planner/Executor dual-phase orchestrator extension for pi coding agent, inspired by Google Antigravity's Orchestrator.",
   "license": "SEE LICENSE IN LICENSE",
   "author": "fan56",

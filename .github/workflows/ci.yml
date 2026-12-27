@@ -34,6 +34,10 @@ jobs:
             pi-host-version: "1.10.0"
           - node-version: 24
             pi-host-version: "1.10.0"
+          - node-version: 22
+            pi-host-version: "1.12.0"
+          - node-version: 24
+            pi-host-version: "1.12.0"
     steps:
       - uses: actions/checkout@v4
 

@@ -28,8 +28,74 @@ env:
   PI_HOST_VERSION: "1.8.0"
 
 jobs:
+  gate-newest:
+    # Gate against the newest verified host (1.12.0), isomorphic to the
+    # 1.8.0 gate inside `publish`. The oldest-supported-host gate stays on
+    # 1.8.0 (peer range >=1.8.0, parseSkillBlock export floor).
+    name: Gate (pi@1.12.0)
+    if: github.repository == 'fan56/pi-orchestrator'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PI_HOST_VERSION: "1.12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Assert zero host pollution in this package
+        run: test ! -d node_modules/@earendil-works && test ! -d node_modules/typebox
+
+      - name: Install host externally
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pi-host" --no-audit --no-fund \
+            "@earendil-works/pi-coding-agent@${PI_HOST_VERSION}"
+          echo "PI_CODING_AGENT_PKG_DIR=$RUNNER_TEMP/pi-host/node_modules/@earendil-works/pi-coding-agent" >> "$GITHUB_ENV"
+
+      - name: Gate (typecheck / test / smoke)
+        run: |
+          npm run typecheck
+          npm test
+          npm run smoke
+
+      - name: Pack & unpack smoke test
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pack" "$RUNNER_TEMP/unpacked"
+          TARBALL=$(npm pack --pack-destination "$RUNNER_TEMP/pack" | tail -n 1)
+          echo "tarball: $TARBALL"
+          LIST=$(tar -tzf "$RUNNER_TEMP/pack/$TARBALL")
+
+          for entry in package/index.ts package/src/ package/package.json package/README.md package/LICENSE; do
+            if printf '%s\n' "$LIST" | grep -Fq "$entry"; then
+              echo "ok: tarball contains $entry"
+            else
+              echo "::error::tarball is missing required entry $entry"
+              exit 1
+            fi
+          done
+
+          for entry in package/test/ package/docs/ package/.npmrc package/node_modules/ package/tsconfig.json; do
+            if printf '%s\n' "$LIST" | grep -Fq "$entry"; then
+              echo "::error::tarball must not contain $entry"
+              exit 1
+            else
+              echo "ok: tarball excludes $entry"
+            fi
+          done
+
+          tar -xzf "$RUNNER_TEMP/pack/$TARBALL" -C "$RUNNER_TEMP/unpacked"
+          PI_SMOKE_EXT_DIR="$RUNNER_TEMP/unpacked/package" SMOKE_ONLY=A node test/smoke/smoke.mjs
+
   publish:
     name: Gate & Publish
+    needs: gate-newest
     if: github.repository == 'fan56/pi-orchestrator'
     runs-on: ubuntu-latest
     timeout-minutes: 15
